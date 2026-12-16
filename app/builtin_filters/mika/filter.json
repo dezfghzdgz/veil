@@ -1,0 +1,8 @@
+{
+  "id": "mika",
+  "name": "Mika (3D avatar)",
+  "type": "avatar",
+  "author": "pixiv Inc. (VRM sample, free licence)",
+  "tags": ["avatar"],
+  "params": {"model": "model.vrm", "framing": "bust", "background": "blur", "bg_color": "#1b1530", "follow": true, "size": 1.0}
+}

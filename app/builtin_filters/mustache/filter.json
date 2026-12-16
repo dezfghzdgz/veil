@@ -1,0 +1,21 @@
+{
+  "id": "mustache",
+  "name": "Mustache",
+  "type": "stickers",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "stickers"
+  ],
+  "params": {
+    "size": 1.0
+  },
+  "parts": [
+    {
+      "image": "mustache.png",
+      "u": 0,
+      "v": 0.95,
+      "w": 1.5
+    }
+  ]
+}

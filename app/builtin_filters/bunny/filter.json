@@ -1,0 +1,43 @@
+{
+  "id": "bunny",
+  "name": "Bunny",
+  "type": "stickers",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "stickers"
+  ],
+  "params": {
+    "size": 1.0
+  },
+  "parts": [
+    {
+      "image": "ear.png",
+      "u": -0.55,
+      "v": -2.05,
+      "w": 0.8,
+      "rot": -8
+    },
+    {
+      "image": "ear.png",
+      "u": 0.55,
+      "v": -2.05,
+      "w": 0.8,
+      "rot": 8,
+      "flip": true
+    },
+    {
+      "image": "nose.png",
+      "u": 0,
+      "v": 0.55,
+      "w": 0.4
+    },
+    {
+      "image": "teeth.png",
+      "u": 0,
+      "v": 1.1,
+      "w": 0.45,
+      "show": "mouth_open"
+    }
+  ]
+}

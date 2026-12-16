@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
 def resource_dir():
@@ -109,7 +109,7 @@ def _download(key, out_dir, i, n, progress):
 
 DEFAULTS = {
     "camera_index": 0,
-    "resolution": "1280x720",
+    "resolution": "1280x720",  # 1080p is possible, 720p keeps tracking fast
     "fps": 30,
     "quality": "max",           # fast | balanced | max
     "hold_seconds": 1.5,
@@ -121,6 +121,11 @@ DEFAULTS = {
     "vcam_backend": "veil",     # veil | obs
     "hold_forever": True,
     "learning": True,
+    "perf_mode": "balanced",    # speed | balanced | quality | custom
+    "track_width": 640,         # tracking runs on a copy this wide
+    "pose_every": 2,            # body model every Nth frame while the face is visible
+    "render_scale": 1.0,        # render at this size, upscale to the camera size
+    "upscale_sharp": 0.5,
     "privacy": "standard",      # off | standard | max
     "safety_delay": 2,          # frames held back so a found head is filtered on earlier frames too
     "cover_others": True,       # hide faces of other people too
@@ -144,6 +149,10 @@ DEFAULTS = {
     "voice_amount": 1.0,
     "voice_semitones": 0.0,
     "voice_gain": 1.0,
+    "voice_in_gain": 1.0,
+    "voice_agc": True,
+    "voice_gate": 0.012,
+    "auto_update": True,
     "voice_in": None,
     "voice_out": None,
     "voice_monitor": False,

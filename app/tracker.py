@@ -65,10 +65,11 @@ POSE_IDX = {
     "mouth_r": 10,
 }
 BODY_IDX = {"shoulder_l": 11, "shoulder_r": 12, "elbow_l": 13, "elbow_r": 14, "wrist_l": 15, "wrist_r": 16,
-            "hip_l": 23, "hip_r": 24}
+            "hip_l": 23, "hip_r": 24, "knee_l": 25, "knee_r": 26, "ankle_l": 27, "ankle_r": 28}
 MIRROR = {"eye_l": "eye_r", "eye_r": "eye_l", "ear_l": "ear_r", "ear_r": "ear_l",
           "mouth_l": "mouth_r", "mouth_r": "mouth_l", "shoulder_l": "shoulder_r", "shoulder_r": "shoulder_l",
-          "hip_l": "hip_r", "hip_r": "hip_l", "elbow_l": "elbow_r", "elbow_r": "elbow_l", "wrist_l": "wrist_r", "wrist_r": "wrist_l"}
+          "hip_l": "hip_r", "hip_r": "hip_l", "elbow_l": "elbow_r", "elbow_r": "elbow_l", "wrist_l": "wrist_r", "wrist_r": "wrist_l",
+          "knee_l": "knee_r", "knee_r": "knee_l", "ankle_l": "ankle_r", "ankle_r": "ankle_l"}
 RY180 = np.diag([-1.0, 1.0, -1.0])
 
 
@@ -259,8 +260,8 @@ class HeadTracker:
         """s: 0 = raw/fast, 1 = very smooth."""
         s = float(np.clip(s, 0, 1))
         self.smoothing = s
-        min_cut = 4.0 - 3.4 * s
-        beta = 0.08 - 0.06 * s
+        min_cut = 4.0 - 2.8 * s       # even at max smoothing it keeps up with fast moves
+        beta = 0.08 - 0.05 * s
         self.f_t = OneEuro(min_cut, beta * 1.5)
         self.f_q = OneEuro(min_cut, beta * 60)
         self.f_face = OneEuro(min_cut * 1.5, beta)
@@ -290,11 +291,46 @@ class HeadTracker:
                 pass
 
     # ---------------------------------------------------------------- detect
+    def _run_pose(self, img, ts_ms, w, h):
+        pr = self.pose.detect_for_video(img, ts_ms)
+        if not pr.pose_landmarks:
+            return None, None
+        lm = pr.pose_landmarks[0]
+        pose_kp = {}
+        for k, i in list(POSE_IDX.items()) + list(BODY_IDX.items()):
+            p = lm[i]
+            vis = min(getattr(p, "visibility", 1.0) or 0.0, getattr(p, "presence", 1.0) or 1.0)
+            # keep points outside the picture too: the body model still
+            # knows where the head is when it is above / beside the frame
+            if math.isfinite(p.x) and math.isfinite(p.y) and -1.5 <= p.x <= 2.5 and -1.5 <= p.y <= 2.5:
+                pose_kp[k] = (np.array([p.x * w, p.y * h]), float(vis))
+        pose_world = None
+        if getattr(pr, "pose_world_landmarks", None):
+            wl = pr.pose_world_landmarks[0]
+            pose_world = {k: np.array([wl[i].x, wl[i].y, wl[i].z])
+                          for k, i in list(POSE_IDX.items()) + list(BODY_IDX.items())}
+            pose_world["_vis"] = {k: pose_kp[k][1] for k in pose_kp}
+        return pose_kp, pose_world
+
     def _detect(self, frame_bgr, ts_ms):
+        """Face mesh and body model run at the same time (two threads)."""
         h, w = frame_bgr.shape[:2]
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         img = self._mp_image(image_format=self._mp_fmt.SRGB, data=rgb)
-        face_kp, face_pts, pose_kp = None, None, None
+        face_kp, face_pts = None, None
+        self._frame_no = getattr(self, "_frame_no", 0) + 1
+        every = max(1, int(getattr(self, "pose_every", 1)))
+        need_pose = self.pose is not None and (
+            (QUALITY.get(self.quality, QUALITY["max"])[1] and self._frame_no % every == 0)
+            or not getattr(self, "_had_face", False)
+            or abs(self.state.yaw_deg) > 35
+        )
+        fut = None
+        if need_pose:
+            if not hasattr(self, "_pool"):
+                from concurrent.futures import ThreadPoolExecutor
+                self._pool = ThreadPoolExecutor(max_workers=1)
+            fut = self._pool.submit(self._run_pose, img, ts_ms, w, h)
 
         fr = self.face.detect_for_video(img, ts_ms)
         if fr.face_landmarks:
@@ -305,29 +341,13 @@ class HeadTracker:
             face_kp = {k: face_pts[list(idx), :2].mean(axis=0) for k, idx in FACE_IDX.items()}
         else:
             self._last_blend = None
+        self._had_face = face_kp is not None
 
-        need_pose = self.pose is not None and (
-            QUALITY.get(self.quality, QUALITY["max"])[1]
-            or face_kp is None
-            or abs(self.state.yaw_deg) > 35
-        )
-        pose_world = None
-        if need_pose:
-            pr = self.pose.detect_for_video(img, ts_ms)
-            if pr.pose_landmarks:
-                lm = pr.pose_landmarks[0]
-                pose_kp = {}
-                for k, i in list(POSE_IDX.items()) + list(BODY_IDX.items()):
-                    p = lm[i]
-                    vis = min(getattr(p, "visibility", 1.0) or 0.0, getattr(p, "presence", 1.0) or 1.0)
-                    # keep points outside the picture too: the body model still
-                    # knows where the head is when it is above / beside the frame
-                    if math.isfinite(p.x) and math.isfinite(p.y) and -1.5 <= p.x <= 2.5 and -1.5 <= p.y <= 2.5:
-                        pose_kp[k] = (np.array([p.x * w, p.y * h]), float(vis))
-                if getattr(pr, "pose_world_landmarks", None):
-                    wl = pr.pose_world_landmarks[0]
-                    pose_world = {k: np.array([wl[i].x, wl[i].y, wl[i].z])
-                                  for k, i in list(POSE_IDX.items()) + list(BODY_IDX.items())}
+        if fut is not None:
+            pose_kp, pose_world = fut.result()
+            self._pose_cache = (pose_kp, pose_world)
+        else:
+            pose_kp, pose_world = getattr(self, "_pose_cache", (None, None))
         self._last_world = pose_world
         return face_kp, face_pts, pose_kp
 

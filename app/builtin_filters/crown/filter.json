@@ -1,0 +1,21 @@
+{
+  "id": "crown",
+  "name": "Crown",
+  "type": "stickers",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "stickers"
+  ],
+  "params": {
+    "size": 1.0
+  },
+  "parts": [
+    {
+      "image": "crown.png",
+      "u": 0,
+      "v": -2.05,
+      "w": 2.1
+    }
+  ]
+}

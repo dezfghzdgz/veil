@@ -61,6 +61,34 @@ def open_camera(index, w, h, fps):
     return None
 
 
+def scale_state(st, k):
+    """Tracking ran on a k-times smaller picture: move everything to full size."""
+    if abs(k - 1.0) < 1e-6 or st.K is None:
+        return st
+    st.K = st.K.copy()
+    st.K[0, 0] *= k
+    st.K[1, 1] *= k
+    st.K[0, 2] *= k
+    st.K[1, 2] *= k
+    if st.face_pts3 is not None:
+        st.face_pts3 = st.face_pts3 * k
+        st.face_pts = st.face_pts3[:, :2]
+    elif st.face_pts is not None:
+        st.face_pts = st.face_pts * k
+    if st.keypoints:
+        st.keypoints = {a: np.asarray(b) * k for a, b in st.keypoints.items()}
+    return st
+
+
+def upscale(img, w, h, sharp=0.5):
+    """Lanczos upscale + contrast-adaptive sharpening (same idea as AMD FSR 1 / CAS)."""
+    up = cv2.resize(img, (w, h), interpolation=cv2.INTER_LANCZOS4)
+    if sharp <= 0.01:
+        return up
+    blur = cv2.GaussianBlur(up, (0, 0), 1.0)
+    return cv2.addWeighted(up, 1.0 + sharp, blur, -sharp, 0)
+
+
 class Adjust:
     """Brightness / contrast / saturation / low light / sharpen, cheap (LUT based)."""
 
@@ -267,6 +295,10 @@ class Engine(QThread):
         return out
 
     def _emit(self, out, st, s, w, h, target_fps):
+        ow, oh = getattr(self, "_out_size", (w, h))
+        if out.shape[1] != ow or out.shape[0] != oh:
+            out = upscale(out, ow, oh, float(s.get("upscale_sharp", 0.5)))
+            w, h = ow, oh
         if self.hidden:
             out = self._hide_frame(out)
         # virtual camera (what Discord / Teams / OBS see)
@@ -371,6 +403,7 @@ class Engine(QThread):
                                      roll=6 * math.sin(tt * 0.5), dist=62)
                     st.locked = True
                     frame = draw_dummy_head(w, h, st)
+                    self._out_size = (w, h)
                     st.seg = dummy_seg(frame, w, h) if seg_needed else None
                 else:
                     ok, frame = cap.read()
@@ -379,9 +412,22 @@ class Engine(QThread):
                         time.sleep(0.5)
                         self._reopen = True
                         continue
+                    out_w, out_h = frame.shape[1], frame.shape[0]
+                    self._out_size = (out_w, out_h)
+                    # render resolution (lower = faster, upscaled at the end)
+                    rs = float(s.get("render_scale", 1.0))
+                    if rs < 0.99:
+                        frame = cv2.resize(frame, (int(out_w * rs) // 2 * 2, int(out_h * rs) // 2 * 2), interpolation=cv2.INTER_AREA)
                     h, w = frame.shape[:2]
                     frame = self.adjust.apply(frame, s)
-                    st = copy.copy(tracker.update(frame))
+                    # tracking runs on a small copy - the models work at ~256 px anyway
+                    tw = int(s.get("track_width", 640))
+                    k = min(1.0, tw / w)
+                    small = cv2.resize(frame, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA) if k < 0.99 else frame
+                    tracker.pose_every = int(s.get("pose_every", 2))
+                    t1 = time.perf_counter()
+                    st = scale_state(copy.copy(tracker.update(small)), 1.0 / k)
+                    self.t_track = (time.perf_counter() - t1) * 1000
                     st.seg = None
                     if seg_needed and paths.get("seg"):
                         try:
@@ -394,7 +440,11 @@ class Engine(QThread):
                         try:
                             if self.sweep is None:
                                 self.sweep = FaceSweep(paths["facedet"])
-                            faces = self.sweep(frame)
+                            self._sweep_n = getattr(self, "_sweep_n", 0) + 1
+                            # every 3rd frame (or every frame while unsure)
+                            if self._sweep_n % 3 == 0 or not st.locked or not hasattr(self, "_faces"):
+                                self._faces = [(x / k, y / k, bw / k, bh / k) for (x, y, bw, bh) in self.sweep(small)]
+                            faces = self._faces
                         except Exception:
                             core.log("face sweep", traceback.format_exc())
 
@@ -412,7 +462,9 @@ class Engine(QThread):
                             st_o = copy.copy(later)
                             st_o.seg = seg_keep
                             borrowed = True
+                    t2 = time.perf_counter()
                     out = self.renderer.render(frame_o, st_o, layers)
+                    self.t_render = (time.perf_counter() - t2) * 1000
                     if shield_on:
                         locked = st_o.locked and not (borrowed and pmode == "max")
                         cmask = build_cover_mask(out.shape, st_o, locked, faces_o, st_o.seg, pmode,
@@ -428,7 +480,8 @@ class Engine(QThread):
                     fps = fps_n / (now - fps_t)
                     fps_n, fps_t = 0, now
                     conn = self.vcam.connected() if self.vcam is not None else None
-                    self.stats.emit({"fps": fps, "ms": proc_ms, "source": st.source if st.ok else "none",
+                    self.stats.emit({"fps": fps, "ms": proc_ms, "t_track": getattr(self, "t_track", 0.0),
+                                     "t_render": getattr(self, "t_render", 0.0), "source": st.source if st.ok else "none",
                                      "yaw": st.yaw_deg if st.ok else 0.0, "demo": self.demo,
                                      "vcam": self.vcam is not None, "vcam_connected": conn,
                                      "size": f"{w}x{h}"})

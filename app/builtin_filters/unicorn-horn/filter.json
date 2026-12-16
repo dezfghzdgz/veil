@@ -1,0 +1,19 @@
+{
+  "id": "unicorn-horn",
+  "name": "Unicorn Horn",
+  "type": "model3d",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "3d"
+  ],
+  "params": {
+    "model": "model.glb",
+    "anchor": "forehead",
+    "size": 1.0,
+    "offset_y": -1.0,
+    "offset_z": 0.5,
+    "rot_x": -18,
+    "occlude": true
+  }
+}

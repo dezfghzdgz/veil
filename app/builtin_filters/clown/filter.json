@@ -1,0 +1,21 @@
+{
+  "id": "clown",
+  "name": "Clown Nose",
+  "type": "stickers",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "stickers"
+  ],
+  "params": {
+    "size": 1.0
+  },
+  "parts": [
+    {
+      "image": "nose.png",
+      "u": 0,
+      "v": 0.6,
+      "w": 0.6
+    }
+  ]
+}

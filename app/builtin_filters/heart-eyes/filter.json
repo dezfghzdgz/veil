@@ -1,0 +1,27 @@
+{
+  "id": "heart-eyes",
+  "name": "Heart Eyes",
+  "type": "stickers",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "stickers"
+  ],
+  "params": {
+    "size": 1.0
+  },
+  "parts": [
+    {
+      "image": "heart.png",
+      "u": -0.5,
+      "v": 0,
+      "w": 0.85
+    },
+    {
+      "image": "heart.png",
+      "u": 0.5,
+      "v": 0,
+      "w": 0.85
+    }
+  ]
+}

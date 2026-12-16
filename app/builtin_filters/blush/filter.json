@@ -1,0 +1,41 @@
+{
+  "id": "blush",
+  "name": "Blush & Sparkle",
+  "type": "stickers",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "stickers"
+  ],
+  "params": {
+    "size": 1.0
+  },
+  "parts": [
+    {
+      "image": "blush.png",
+      "u": -0.85,
+      "v": 0.55,
+      "w": 0.75,
+      "alpha": 0.55
+    },
+    {
+      "image": "blush.png",
+      "u": 0.85,
+      "v": 0.55,
+      "w": 0.75,
+      "alpha": 0.55
+    },
+    {
+      "image": "star.png",
+      "u": 1.35,
+      "v": -0.6,
+      "w": 0.35
+    },
+    {
+      "image": "star.png",
+      "u": -1.4,
+      "v": -0.9,
+      "w": 0.25
+    }
+  ]
+}

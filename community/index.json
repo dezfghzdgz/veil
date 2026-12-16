@@ -1,0 +1,39 @@
+{
+  "filters": [
+    {
+      "id": "comm-gold-glitch",
+      "name": "Gold Glitch Censor",
+      "author": "Veil team",
+      "type": "glitch_censor",
+      "tags": [
+        "censor",
+        "cyberpunk"
+      ],
+      "package": "packages/gold-glitch.veil",
+      "thumb": "thumbs/gold-glitch.png"
+    },
+    {
+      "id": "comm-ninja",
+      "name": "Ninja Mask",
+      "author": "Veil team",
+      "type": "image",
+      "tags": [
+        "privacy",
+        "fun"
+      ],
+      "package": "packages/ninja.veil",
+      "thumb": "thumbs/ninja.png"
+    },
+    {
+      "id": "comm-pink-visor",
+      "name": "Pink Visor",
+      "author": "Veil team",
+      "type": "visor",
+      "tags": [
+        "cyberpunk"
+      ],
+      "package": "packages/pink-visor.veil",
+      "thumb": "thumbs/pink-visor.png"
+    }
+  ]
+}

@@ -394,6 +394,7 @@ class LivePage(QWidget):
         self.chip_src.setText(f"<span style='color:{dot}'>●</span> {tr('src_' + src)}")
         self.chip_fps.setText(f"{s.get('fps', 0):.0f} fps")
         self.chip_ms.setText(f"{s.get('ms', 0):.0f} ms")
+        self.chip_ms.setToolTip(f"{tr('t_track')}: {s.get('t_track', 0):.0f} ms\n{tr('t_render')}: {s.get('t_render', 0):.0f} ms")
         self.chip_vcam.setObjectName("chipOn" if s.get("vcam") else "chip")
         txt = tr("vcam")
         if s.get("vcam") and s.get("vcam_connected"):
@@ -445,7 +446,7 @@ class FilterCard(QFrame):
 
 
 class LibraryPage(QWidget):
-    TAGS = ["all", "avatar", "censor", "cyberpunk", "fun", "privacy", "background", "mine"]
+    TAGS = ["all", "avatar", "stickers", "3d", "censor", "cyberpunk", "fun", "privacy", "background", "mine"]
 
     def __init__(self, win):
         super().__init__()
@@ -470,6 +471,7 @@ class LibraryPage(QWidget):
         menu = QMenu(addb)
         menu.addAction(icon("image", size=16), tr("from_image"), win.add_from_image)
         menu.addAction(icon("star", size=16), tr("add_avatar"), win.add_avatar)
+        menu.addAction(icon("package", size=16), tr("add_model3d"), win.add_model3d)
         menu.addAction(icon("package", size=16), tr("import_pkg"), win.import_package)
         addb.setMenu(menu)
         top.addWidget(addb)
@@ -586,6 +588,22 @@ class SettingsPage(QWidget):
         fps.currentIndexChanged.connect(lambda i: self._pro_combo(fps, "fps", 60, reopen=True))
         self._row(cam, tr("fps"), fps)
 
+        # performance
+        pf = self._section(lay, "settings", tr("performance"))
+        pm2 = QComboBox()
+        for k in ("speed", "balanced", "quality"):
+            pm2.addItem(tr("perf_" + k), k)
+        pm2.setCurrentIndex(max(0, pm2.findData(s.get("perf_mode", "balanced"))))
+        pm2.currentIndexChanged.connect(lambda i: self._perf(pm2.itemData(i)))
+        self._row(pf, tr("perf_mode"), pm2, tr("perf_help"))
+        rsc = QComboBox()
+        for v in (1.0, 0.75, 0.5):
+            rsc.addItem(f"{int(v * 100)} %", v)
+        rsc.setCurrentIndex(max(0, rsc.findData(float(s.get("render_scale", 1.0)))))
+        rsc.currentIndexChanged.connect(lambda i: self._set("render_scale", rsc.itemData(i)))
+        self._row(pf, tr("render_scale"), rsc, tr("render_scale_help"))
+        self._row(pf, tr("upscale_sharp"), self._slider(0.0, 1.0, s.get("upscale_sharp", 0.5), "upscale_sharp", live=True))
+
         # image
         im = self._section(lay, "image", tr("picture"))
         self._row(im, tr("brightness"), self._slider(-1.0, 1.0, s["brightness"], "brightness", live=True))
@@ -694,7 +712,16 @@ class SettingsPage(QWidget):
         accw = QWidget()
         accw.setLayout(acc)
         self._row(look, tr("accent"), accw)
-        lay.addWidget(label(f"{core.APP_NAME} {core.VERSION}", "muted"))
+        up = self._section(lay, "upload", tr("updates"))
+        self._row(up, tr("auto_update"), self._check("auto_update"))
+        ur = QHBoxLayout()
+        ur.addWidget(label(f"{core.APP_NAME} {core.VERSION}", "muted"))
+        ur.addStretch()
+        ub = QPushButton(tr("check_updates"))
+        ub.clicked.connect(lambda: __import__("app.ui_update", fromlist=["check"]).check(self.win, quiet=False))
+        ur.addWidget(ub)
+        up.addLayout(ur)
+        lay.addWidget(label("Mika avatar © pixiv Inc. (VRM sample, VRM Public License 1.0)", "muted"))
         lay.addStretch()
         scroll.setWidget(host)
         outer.addWidget(scroll, 1)
@@ -745,6 +772,15 @@ class SettingsPage(QWidget):
         else:
             s.sliderReleased.connect(lambda: self._set(key, round(lo + (hi - lo) * s.value() / 1000, 3), rebuild=True))
         return s
+
+    PERF = {"speed": (480, 3, 0.67), "balanced": (640, 2, 1.0), "quality": (960, 1, 1.0)}
+
+    def _perf(self, mode):
+        tw, pe, rs = self.PERF[mode]
+        self.win.settings.update({"perf_mode": mode, "track_width": tw, "pose_every": pe, "render_scale": rs})
+        self.win.settings.save()
+        self.win.build_ui()
+        self.win.go(3)
 
     def _pro_combo(self, cb, key, pro_value, reopen=False):
         val = cb.currentData()
@@ -815,6 +851,9 @@ class MainWindow(QMainWindow):
             self._lic_worker.start()
         if not self.settings.get("onboarded"):
             QTimer.singleShot(400, self.first_run)
+        elif self.settings.get("auto_update", True):
+            from . import ui_update
+            QTimer.singleShot(4000, lambda: ui_update.check(self, quiet=True))
 
     # ------------------------------------------------------------ layout
     def build_ui(self):
@@ -840,7 +879,7 @@ class MainWindow(QMainWindow):
         sv.addSpacing(18)
         self.nav = []
         for i, (ic, key) in enumerate((("live", "nav_live"), ("library", "nav_library"), ("mic", "nav_voice"),
-                                       ("settings", "nav_settings"), ("star", "nav_pro"))):
+                                       ("settings", "nav_settings"), ("star", "nav_pro"), ("upload", "nav_community"))):
             b = QPushButton("  " + tr(key))
             b.setObjectName("navbtn")
             b.setIcon(icon(ic, size=18))
@@ -870,6 +909,7 @@ class MainWindow(QMainWindow):
         sv.addWidget(vc)
         h.addWidget(side)
 
+        from .ui_community import CommunityPage
         from .ui_pro import ProPage
         from .ui_voice import VoicePage
         self.stack = QStackedWidget()
@@ -878,7 +918,8 @@ class MainWindow(QMainWindow):
         self.voice_page = VoicePage(self)
         self.settings_page = SettingsPage(self)
         self.pro_page = ProPage(self)
-        for p in (self.live, self.lib_page, self.voice_page, self.settings_page, self.pro_page):
+        self.community_page = CommunityPage(self)
+        for p in (self.live, self.lib_page, self.voice_page, self.settings_page, self.pro_page, self.community_page):
             self.stack.addWidget(p)
         h.addWidget(self.stack, 1)
         self.setCentralWidget(root)
@@ -1139,6 +1180,19 @@ class MainWindow(QMainWindow):
         except Exception as e:
             core.log("avatar import", traceback.format_exc())
             QMessageBox.warning(self, tr("add_avatar"), tr("avatar_bad") + "\n\n" + str(e))
+            return
+        self._after_library_change(f"{tr('added')}: {f.name}")
+        self.try_filter(f)
+
+    def add_model3d(self):
+        fn, _ = QFileDialog.getOpenFileName(self, tr("add_model3d"), "", "3D model (*.glb *.vrm)")
+        if not fn:
+            return
+        try:
+            f = self.library.add_model3d(fn)
+        except Exception as e:
+            core.log("3d import", traceback.format_exc())
+            QMessageBox.warning(self, tr("add_model3d"), tr("model_bad") + "\n\n" + str(e))
             return
         self._after_library_change(f"{tr('added')}: {f.name}")
         self.try_filter(f)

@@ -63,7 +63,7 @@ def _trs(n):
 
 
 class VRM:
-    def __init__(self, path):
+    def __init__(self, path, allow_plain=False):
         data = open(path, "rb").read()
         magic, _, _ = struct.unpack("<III", data[:12])
         if magic != 0x46546C67:
@@ -80,7 +80,8 @@ class VRM:
         j = self.j
         ext = j.get("extensions", {})
         self.version = 1 if "VRMC_vrm" in ext else 0
-        if self.version == 0 and "VRM" not in ext:
+        self.plain = "VRMC_vrm" not in ext and "VRM" not in ext
+        if self.plain and not allow_plain:
             raise ValueError("This .glb is not a VRM avatar")
         self.name = os.path.splitext(os.path.basename(path))[0]
         self.nodes = j["nodes"]
@@ -100,6 +101,9 @@ class VRM:
             walk(r)
         self.global_rest = self._globals({})
         # humanoid bones
+        if self.plain:
+            self.bones, self.expr, self.textures, self.constraints, self.aims = {}, {}, {}, [], []
+            return
         if self.version == 1:
             hb = ext["VRMC_vrm"]["humanoid"]["humanBones"]
             self.bones = {k: v["node"] for k, v in hb.items()}
@@ -283,8 +287,8 @@ void main(){
 class AvatarRenderer:
     """Load once, then pose(...) + render(...) every frame."""
 
-    def __init__(self, path):
-        self.vrm = VRM(path)
+    def __init__(self, path, allow_plain=False):
+        self.vrm = VRM(path, allow_plain=allow_plain)
         v = self.vrm
         self.ctx = context()
         ctx = self.ctx
@@ -343,6 +347,7 @@ class AvatarRenderer:
         g = self.vrm.global_rest
         hb = self.vrm.bones
         self.head_pos = g[hb["head"]][:3, 3] if "head" in hb else np.array([0, 1.4, 0])
+        self.G = g
         self.flip = self.vrm.version == 0   # VRM 0.x faces -Z
 
     def _tex(self, ti):
@@ -413,6 +418,20 @@ class AvatarRenderer:
             self._set(up, Rup, smooth)
             if d_lo is not None:
                 self._set(lo, shortest_arc(d_lo, tgt_lo), smooth)
+        # hips + legs (full body, when the body model sees them)
+        if body and all(k in body for k in ("hip_l", "hip_r")):
+            hv = S @ (body["hip_l"] - body["hip_r"])
+            hv[1] *= 0.5
+            self._set("hips", shortest_arc(np.array([1.0, 0, 0]), hv), smooth)
+            vis = body.get("_vis", {})
+            for side, s_ in (("left", "l"), ("right", "r")):
+                if all(vis.get(f"{j}_{s_}", 0) > 0.6 for j in ("hip", "knee", "ankle")):
+                    du = rest_dir(f"{side}UpperLeg", f"{side}LowerLeg")
+                    dl = rest_dir(f"{side}LowerLeg", f"{side}Foot")
+                    if du is not None:
+                        self._set(f"{side}UpperLeg", shortest_arc(du, S @ (body[f"knee_{s_}"] - body[f"hip_{s_}"])), smooth)
+                    if dl is not None:
+                        self._set(f"{side}LowerLeg", shortest_arc(dl, S @ (body[f"ankle_{s_}"] - body[f"knee_{s_}"])), smooth)
         # expressions
         if blend:
             e = map_expressions(blend)
@@ -436,7 +455,7 @@ class AvatarRenderer:
             self.expr_w["blink"] = bl
 
     # -------------------------------------------------------------- render
-    def render(self, w, h, framing=1.0):
+    def render(self, w, h, framing=1.0, full_body=False):
         ctx = self.ctx
         if self.size != (w, h):
             self.fbo = ctx.framebuffer(color_attachments=[ctx.texture((w, h), 4)],
@@ -474,14 +493,37 @@ class AvatarRenderer:
         # camera: head and shoulders
         hp = F @ self.head_pos
         aspect = w / h
-        dist = 0.95 * framing
-        eye = np.array([0, hp[1] + 0.02, dist])
-        view = look_at(eye, [0, hp[1] - 0.04, 0])
+        if full_body:
+            cy = hp[1] * 0.52
+            dist = hp[1] * 2.3 * framing
+            eye = np.array([0, cy + 0.05, dist])
+            view = look_at(eye, [0, cy, 0])
+        else:
+            dist = 0.95 * framing
+            eye = np.array([0, hp[1] + 0.02, dist])
+            view = look_at(eye, [0, hp[1] - 0.04, 0])
         proj = perspective(30, aspect, 0.05, 20)
         vp = (proj @ view)
         root = np.eye(4, dtype=np.float32)
         root[:3, :3] = F
         self.last_vp, self.last_root, self.last_G = vp, root, G
+        return self._draw(w, h, vp, root, G)
+
+    def prepare(self, rot_override=None):
+        """Pose + morphs + joints without drawing (used by 3D accessories)."""
+        G = self.vrm.posed_globals(rot_override or {}) if not self.vrm.plain else self.vrm.global_rest
+        self.G = G
+        for si, s in enumerate(self.skins):
+            mats = np.stack([G[jn] @ self.ibm[si][k] for k, jn in enumerate(s["joints"])])
+            self.joint_tex[si].write(mats.transpose(0, 2, 1).reshape(len(s["joints"]), 16).astype(np.float32).tobytes())
+        return G
+
+    def _draw(self, w, h, vp, root, G, pre=None, read=None):
+        ctx = self.ctx
+        if self.size != (w, h):
+            self.fbo = ctx.framebuffer(color_attachments=[ctx.texture((w, h), 4)],
+                                       depth_attachment=ctx.depth_renderbuffer((w, h)))
+            self.size = (w, h)
         self.fbo.use()
         ctx.clear(0, 0, 0, 0)
         ctx.enable(moderngl.DEPTH_TEST)
@@ -490,6 +532,8 @@ class AvatarRenderer:
         self.prog["light"].value = (0.3, 0.6, 0.8)
         self.prog["joints"].value = 1
         self.prog["tex"].value = 0
+        if pre is not None:
+            pre()
         for passno in (0, 1):
             for p in self.prims:
                 blend = p["alpha"] == 2
@@ -518,8 +562,13 @@ class AvatarRenderer:
                 self.prog["cutoff"].value = p["cutoff"]
                 p["vao"].render()
         ctx.disable(moderngl.BLEND)
-        raw = self.fbo.read(components=4)
-        img = np.frombuffer(raw, np.uint8).reshape(h, w, 4)[::-1]
+        if read is None:
+            raw = self.fbo.read(components=4)
+            img = np.frombuffer(raw, np.uint8).reshape(h, w, 4)[::-1]
+            return cv2.cvtColor(img, cv2.COLOR_RGBA2BGRA)
+        x0, y0, x1, y1 = read
+        raw = self.fbo.read(viewport=(x0, h - y1, x1 - x0, y1 - y0), components=4)
+        img = np.frombuffer(raw, np.uint8).reshape(y1 - y0, x1 - x0, 4)[::-1]
         return cv2.cvtColor(img, cv2.COLOR_RGBA2BGRA)
 
     def head_screen(self, w, h):

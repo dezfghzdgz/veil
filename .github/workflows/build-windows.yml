@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -74,3 +77,19 @@ jobs:
         with:
           name: Veil-windows
           path: dist/Veil
+
+      - name: Package zip
+        shell: pwsh
+        run: Compress-Archive -Path dist/Veil/* -DestinationPath Veil-windows.zip
+
+      - name: Publish release (used by in-app updates)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(python -c "import re;print(re.search(r'VERSION = \"([^\"]+)\"', open('app/core.py').read()).group(1))")
+          if gh release view "v$VER" >/dev/null 2>&1; then
+            gh release upload "v$VER" Veil-windows.zip --clobber
+          else
+            gh release create "v$VER" Veil-windows.zip --title "Veil $VER" --notes "Veil $VER (beta)"
+          fi

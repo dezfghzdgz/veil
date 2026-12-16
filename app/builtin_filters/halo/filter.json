@@ -1,0 +1,19 @@
+{
+  "id": "halo",
+  "name": "Halo",
+  "type": "model3d",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "3d"
+  ],
+  "params": {
+    "model": "model.glb",
+    "anchor": "head_top",
+    "size": 1.0,
+    "offset_y": -5.0,
+    "offset_z": 0.0,
+    "rot_x": 0,
+    "occlude": true
+  }
+}

@@ -79,7 +79,19 @@ TYPE_PARAMS = {
     "vhs": [
         ("strength", "p_strength", "float", 0.0, 1.0),
     ],
+    "stickers": [
+        ("size", "p_size", "float", 0.4, 2.0),
+    ],
+    "model3d": [
+        ("anchor", "p_anchor", "choice:head_top,forehead,eyes,nose,mouth,chin", 0, 0),
+        ("size", "p_size", "float", 0.2, 3.0),
+        ("offset_y", "p_offset_y", "float", -12.0, 12.0),
+        ("offset_z", "p_offset_z", "float", -8.0, 8.0),
+        ("rot_x", "p_tilt", "float", -90.0, 90.0),
+        ("occlude", "p_occlude", "bool", 0, 1),
+    ],
     "avatar": [
+        ("framing", "p_framing", "choice:bust,full", 0, 0),
         ("background", "p_background", "choice:blur,room,color,green", 0, 0),
         ("bg_color", "p_color", "color", 0, 0),
         ("follow", "p_follow", "bool", 0, 1),
@@ -114,7 +126,10 @@ DEFAULT_PARAMS = {
     "void": {"area": "head", "eye_glow": 0.8, "color": "#ff2240"},
     "colormap": {"palette": "thermal", "area": "head"},
     "vhs": {"strength": 0.6},
-    "avatar": {"model": "model.vrm", "background": "blur", "bg_color": "#1b1530", "follow": True, "size": 1.0},
+    "stickers": {"size": 1.0},
+    "model3d": {"model": "model.glb", "anchor": "head_top", "size": 1.0, "offset_y": 0.0, "offset_z": 0.0,
+                "rot_x": 0.0, "occlude": True},
+    "avatar": {"framing": "bust", "model": "model.vrm", "background": "blur", "bg_color": "#1b1530", "follow": True, "size": 1.0},
     "bg_blur": {"strength": 0.7},
     "bg_color": {"color": "#0b0d1a", "grid": True, "edge_glow": 0.6, "glow_color": "#ff2bd6"},
     "bg_image": {"dim": 0.0},
@@ -144,6 +159,7 @@ class FilterDef:
     params: dict = field(default_factory=dict)
     image: str | None = None
     builtin: bool = False
+    parts: list = field(default_factory=list)
     _img_cache: np.ndarray | None = None
 
     def full_params(self):
@@ -173,6 +189,8 @@ class FilterDef:
              "tags": self.tags, "params": self.params}
         if self.image:
             d["image"] = self.image
+        if self.parts:
+            d["parts"] = self.parts
         return d
 
 
@@ -185,7 +203,7 @@ def load_filter_dir(path, builtin=False):
     return FilterDef(
         id=d.get("id") or os.path.basename(path), name=d.get("name") or os.path.basename(path),
         type=d["type"], path=path, author=d.get("author", ""), tags=list(d.get("tags", [])),
-        params=d.get("params", {}), image=d.get("image"), builtin=builtin,
+        params=d.get("params", {}), image=d.get("image"), builtin=builtin, parts=list(d.get("parts", [])),
     )
 
 
@@ -247,6 +265,18 @@ class Library:
         self.reload()
         return self.get(fdef.id)
 
+    def add_model3d(self, glb_path, name=None):
+        from .avatar import VRM
+        VRM(glb_path, allow_plain=True)  # validates
+        name = name or os.path.splitext(os.path.basename(glb_path))[0]
+        d = self._new_dir(name)
+        shutil.copy(glb_path, os.path.join(d, "model.glb"))
+        fdef = FilterDef(id="user-" + uuid.uuid4().hex[:8], name=name, type="model3d", path=d, author="You",
+                         tags=["mine", "3d"], params=dict(DEFAULT_PARAMS["model3d"]))
+        self.save(fdef)
+        self.reload()
+        return self.get(fdef.id)
+
     def import_package(self, pkg_path):
         """Import a .veil / .zip package (folder with filter.json inside)."""
         d = self._new_dir(os.path.splitext(os.path.basename(pkg_path))[0])
@@ -282,9 +312,12 @@ class Library:
         d = self._new_dir(fdef.name)
         if fdef.image:
             shutil.copy(os.path.join(fdef.path, fdef.image), os.path.join(d, fdef.image))
+        for fn in os.listdir(fdef.path):
+            if fn != "filter.json" and os.path.isfile(os.path.join(fdef.path, fn)):
+                shutil.copy(os.path.join(fdef.path, fn), os.path.join(d, fn))
         nf = FilterDef(id="user-" + uuid.uuid4().hex[:8], name=fdef.name + " (mine)", type=fdef.type,
                        path=d, author="You", tags=list(set(fdef.tags) | {"mine"}), params=dict(params),
-                       image=fdef.image)
+                       image=fdef.image, parts=list(fdef.parts))
         self.save(nf)
         self.reload()
         return self.get(nf.id)
@@ -772,6 +805,66 @@ class Renderer:
         o = cv2.add(o, cv2.merge([n, n, n]))
         out[:] = o
 
+    # -------------------------------------------------------- stickers (Snapchat-style)
+    _sprites = {}
+
+    def _sprite(self, fdef, name):
+        key = (fdef.path, name)
+        if key not in self._sprites:
+            img = cv2.imread(os.path.join(fdef.path, name), cv2.IMREAD_UNCHANGED)
+            if img is not None and img.ndim == 3 and img.shape[2] == 3:
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+            self._sprites[key] = img
+        return self._sprites[key]
+
+    def _r_stickers(self, out, st, p, a, t, L):
+        if st.face_pts is not None:
+            P = st.face_pts
+            er, el, mouth = P[[33, 133]].mean(0), P[[263, 362]].mean(0), P[[13, 14]].mean(0)
+            lips = float(np.linalg.norm(P[13] - P[14]))
+        else:
+            if facing(st, np.array([[0, 0, -10.5]]), np.array([[0, 0, -1.0]]))[0] < 0.05:
+                return  # face turned away
+            er, el, mouth = st.project([MODEL["eye_r"], MODEL["eye_l"], (0, 3.8, -9.0)])
+            lips = 0.0
+        mid = (er + el) / 2
+        X, V = el - er, mouth - mid
+        lx, lv = float(np.linalg.norm(X)), float(np.linalg.norm(V))
+        if lv < 2:
+            return
+        ex = X / max(lx, 1e-6)
+        ey = V / lv
+        L_ = max(lx, lv * 0.9)
+        mouth_open = (st.blend or {}).get("jawOpen", 0.0) > 0.25 or lips / lv > 0.12
+        size = float(p.get("size", 1.0))
+        for part in L.fdef.parts:
+            if part.get("show") == "mouth_open" and not mouth_open:
+                continue
+            img = self._sprite(L.fdef, part["image"])
+            if img is None:
+                continue
+            ih, iw = img.shape[:2]
+            c = mid + float(part.get("u", 0)) * X * size + float(part.get("v", 0)) * V * size
+            wpx = float(part.get("w", 1.0)) * lx * size
+            hpx = float(part.get("w", 1.0)) * L_ * size * ih / iw
+            r = math.radians(float(part.get("rot", 0)))
+            ax = ex * math.cos(r) + ey * math.sin(r)
+            ay = -ex * math.sin(r) + ey * math.cos(r)
+            if part.get("flip"):
+                img = img[:, ::-1]
+            quad = np.array([c - ax * wpx / 2 - ay * hpx / 2, c + ax * wpx / 2 - ay * hpx / 2,
+                             c + ax * wpx / 2 + ay * hpx / 2, c - ax * wpx / 2 + ay * hpx / 2])
+            self._warp_patch(out, np.ascontiguousarray(img), quad, a * float(part.get("alpha", 1.0)))
+
+    # -------------------------------------------------------- 3D accessory
+    def _r_model3d(self, out, st, p, a, t, L):
+        path = os.path.join(L.fdef.path, L.fdef.params.get("model") or "model.glb")
+        key = ("acc", path)
+        if key not in self._avatars:
+            from .model3d import Accessory
+            self._avatars[key] = Accessory(path)
+        self._avatars[key].render(out, st, p, a)
+
     # -------------------------------------------------------- 3D avatar
     def _avatar_for(self, fdef):
         path = os.path.join(fdef.path, fdef.params.get("model") or "model.vrm")
@@ -785,7 +878,11 @@ class Renderer:
         av = self._avatar_for(L.fdef)
         R = cv2.Rodrigues(st.rvec.reshape(3, 1))[0] if st.ok else None
         av.drive(R, st.blend if st.ok else None, st.body, t=t)
-        img = av.render(w, h)
+        # render the avatar at most ~960 px wide and scale up (fast at 1080p)
+        rk = min(1.0, 960.0 / w)
+        img = av.render(int(w * rk), int(h * rk), full_body=p.get("framing") == "full")
+        if rk < 1.0:
+            img = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR)
         # background: you are never visible behind the avatar
         bg_mode = p.get("background", "blur")
         if bg_mode == "room" and st.seg is not None:

@@ -132,17 +132,19 @@ class FaceMeshOverlay:
         ctx.disable(moderngl.CULL_FACE)
         self._texture(tex_key, img_bgra).use(0)
         vao.render()
-        raw = self.fbo.read(components=4)
+        # read back only the area the mesh covers (much faster at 1080p)
+        x0 = int(max(0, np.floor(V[:, 0].min())))
+        x1 = int(min(w, np.ceil(V[:, 0].max()) + 1))
+        y0 = int(max(0, np.floor(V[:, 1].min())))
+        y1 = int(min(h, np.ceil(V[:, 1].max()) + 1))
         vao.release()
         vbo.release()
         ibo.release()
-        rgba = np.frombuffer(raw, np.uint8).reshape(h, w, 4)[::-1]
-        a = rgba[..., 3]
-        ys, xs = np.where(a > 0)
-        if len(xs) == 0:
+        if x1 - x0 < 2 or y1 - y0 < 2:
             return
-        x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
-        am = (a[y0:y1, x0:x1].astype(np.float32) / 255.0 * alpha)[..., None]
-        src = rgba[y0:y1, x0:x1, 2::-1].astype(np.float32)  # RGBA -> BGR
+        raw = self.fbo.read(viewport=(x0, h - y1, x1 - x0, y1 - y0), components=4)
+        rgba = np.frombuffer(raw, np.uint8).reshape(y1 - y0, x1 - x0, 4)[::-1]
+        am = (rgba[..., 3].astype(np.float32) / 255.0 * alpha)[..., None]
+        src = rgba[..., 2::-1].astype(np.float32)  # RGBA -> BGR
         dst = out[y0:y1, x0:x1].astype(np.float32)
         out[y0:y1, x0:x1] = (dst * (1 - am) + src * am).astype(np.uint8)

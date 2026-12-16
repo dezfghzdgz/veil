@@ -77,6 +77,11 @@ def spectral_centroid(x, sr=SR):
 
 def calibrate(x, sr=SR):
     """Voice profile from a few spoken sentences."""
+    x = np.asarray(x, np.float32)
+    peak = float(np.abs(x).max()) if len(x) else 0.0
+    if peak < 0.004:
+        raise ValueError("too_quiet")
+    x = x * (0.5 / peak)          # quiet microphones are fine - normalise first
     f0 = yin_f0(x, sr)
     voiced = f0[f0 > 0]
     if len(voiced) < 10:
@@ -331,6 +336,8 @@ class VoiceEngine:
         self.mon_q = deque(maxlen=48)
         self.error = None
         self.muted = False
+        self._agc = 1.0
+        self._gate = 0.0
 
     def running(self):
         return self.stream is not None
@@ -368,7 +375,18 @@ class VoiceEngine:
 
         def cb(indata, outdata, frames, t, status):
             try:
-                x = indata[:, 0].astype(np.float32)
+                x = indata[:, 0].astype(np.float32) * float(self.s.get("voice_in_gain", 1.0))
+                rms = float(np.sqrt(np.mean(x ** 2)))
+                # automatic gain: quiet mics get louder (speech only, max x8)
+                if self.s.get("voice_agc", True) and rms > 0.004:
+                    want = min(8.0, max(0.5, 0.07 / rms))
+                    self._agc = self._agc * 0.97 + want * 0.03
+                x = x * (self._agc if self.s.get("voice_agc", True) else 1.0)
+                # noise gate: silence between words stays silent (no hiss, no robot buzz)
+                gate = float(self.s.get("voice_gate", 0.012))
+                level = rms * (self._agc if self.s.get("voice_agc", True) else 1.0)
+                self._gate = min(1.0, self._gate + 0.25) if level > gate else max(0.0, self._gate - 0.08)
+                x = x * self._gate
                 self.level_in = float(np.sqrt(np.mean(x ** 2)))
                 if self.muted:
                     y = np.zeros_like(x)

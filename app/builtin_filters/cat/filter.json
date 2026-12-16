@@ -1,0 +1,42 @@
+{
+  "id": "cat",
+  "name": "Cat",
+  "type": "stickers",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "stickers"
+  ],
+  "params": {
+    "size": 1.0
+  },
+  "parts": [
+    {
+      "image": "ear.png",
+      "u": -0.95,
+      "v": -1.45,
+      "w": 1.15,
+      "rot": -12
+    },
+    {
+      "image": "ear.png",
+      "u": 0.95,
+      "v": -1.45,
+      "w": 1.15,
+      "rot": 12,
+      "flip": true
+    },
+    {
+      "image": "nose.png",
+      "u": 0,
+      "v": 0.55,
+      "w": 0.45
+    },
+    {
+      "image": "whiskers.png",
+      "u": 0,
+      "v": 0.72,
+      "w": 2.6
+    }
+  ]
+}

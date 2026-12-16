@@ -1,0 +1,44 @@
+{
+  "id": "dog",
+  "name": "Dog",
+  "type": "stickers",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "stickers"
+  ],
+  "params": {
+    "size": 1.0
+  },
+  "parts": [
+    {
+      "image": "ear.png",
+      "u": -1.05,
+      "v": -1.15,
+      "w": 1.0,
+      "rot": 20,
+      "flip": false
+    },
+    {
+      "image": "ear.png",
+      "u": 1.05,
+      "v": -1.15,
+      "w": 1.0,
+      "rot": -20,
+      "flip": true
+    },
+    {
+      "image": "nose.png",
+      "u": 0,
+      "v": 0.55,
+      "w": 0.75
+    },
+    {
+      "image": "tongue.png",
+      "u": 0,
+      "v": 1.35,
+      "w": 0.55,
+      "show": "mouth_open"
+    }
+  ]
+}

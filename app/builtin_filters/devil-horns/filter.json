@@ -1,0 +1,19 @@
+{
+  "id": "devil-horns",
+  "name": "Devil Horns",
+  "type": "model3d",
+  "author": "Veil",
+  "tags": [
+    "fun",
+    "3d"
+  ],
+  "params": {
+    "model": "model.glb",
+    "anchor": "forehead",
+    "size": 1.0,
+    "offset_y": -1.5,
+    "offset_z": 2.0,
+    "rot_x": -10,
+    "occlude": true
+  }
+}
