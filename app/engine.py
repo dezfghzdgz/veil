@@ -77,6 +77,8 @@ def scale_state(st, k):
         st.face_pts = st.face_pts * k
     if st.keypoints:
         st.keypoints = {a: np.asarray(b) * k for a, b in st.keypoints.items()}
+    if st.hands:
+        st.hands = {a: {"img": v["img"] * k, "world": v["world"]} for a, v in st.hands.items()}
     return st
 
 
@@ -340,7 +342,7 @@ class Engine(QThread):
             if paths.get("face"):
                 t = HeadTracker(paths["face"], paths.get("pose_full"), paths.get("pose_lite"),
                                 quality=s.get("quality", "max"), hold_seconds=hold,
-                                smoothing=float(s.get("smoothing", 0.5)))
+                                smoothing=float(s.get("smoothing", 0.5)), hand_model=paths.get("hand"))
                 t.learn = self.learner if s.get("learning", True) else None
                 return t
         except Exception as e:
@@ -424,7 +426,8 @@ class Engine(QThread):
                     tw = int(s.get("track_width", 640))
                     k = min(1.0, tw / w)
                     small = cv2.resize(frame, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA) if k < 0.99 else frame
-                    tracker.pose_every = int(s.get("pose_every", 2))
+                    tracker.pose_every = 1 if has_avatar(layers) else int(s.get("pose_every", 2))
+                    tracker.want_hands = has_avatar(layers) and bool(s.get("track_hands", True))
                     t1 = time.perf_counter()
                     st = scale_state(copy.copy(tracker.update(small)), 1.0 / k)
                     self.t_track = (time.perf_counter() - t1) * 1000

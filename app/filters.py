@@ -91,7 +91,7 @@ TYPE_PARAMS = {
         ("occlude", "p_occlude", "bool", 0, 1),
     ],
     "avatar": [
-        ("framing", "p_framing", "choice:bust,full", 0, 0),
+        ("framing", "p_framing", "choice:auto,bust,full", 0, 0),
         ("background", "p_background", "choice:blur,room,color,green", 0, 0),
         ("bg_color", "p_color", "color", 0, 0),
         ("follow", "p_follow", "bool", 0, 1),
@@ -129,7 +129,7 @@ DEFAULT_PARAMS = {
     "stickers": {"size": 1.0},
     "model3d": {"model": "model.glb", "anchor": "head_top", "size": 1.0, "offset_y": 0.0, "offset_z": 0.0,
                 "rot_x": 0.0, "occlude": True},
-    "avatar": {"framing": "bust", "model": "model.vrm", "background": "blur", "bg_color": "#1b1530", "follow": True, "size": 1.0},
+    "avatar": {"framing": "auto", "model": "model.vrm", "background": "blur", "bg_color": "#1b1530", "follow": True, "size": 1.0},
     "bg_blur": {"strength": 0.7},
     "bg_color": {"color": "#0b0d1a", "grid": True, "edge_glow": 0.6, "glow_color": "#ff2bd6"},
     "bg_image": {"dim": 0.0},
@@ -877,10 +877,16 @@ class Renderer:
         h, w = out.shape[:2]
         av = self._avatar_for(L.fdef)
         R = cv2.Rodrigues(st.rvec.reshape(3, 1))[0] if st.ok else None
-        av.drive(R, st.blend if st.ok else None, st.body, t=t)
+        av.drive(R, st.blend if st.ok else None, st.body, t=t, hands=st.hands,
+                 face3=st.face_pts3 if st.ok else None)
         # render the avatar at most ~960 px wide and scale up (fast at 1080p)
         rk = min(1.0, 960.0 / w)
-        img = av.render(int(w * rk), int(h * rk), full_body=p.get("framing") == "full")
+        fr = p.get("framing", "auto")
+        if fr == "auto":
+            vis = (st.body or {}).get("_vis", {})
+            # whole figure as soon as your knees are in the picture
+            fr = "full" if min(vis.get("knee_l", 0), vis.get("knee_r", 0)) > 0.6 else "bust"
+        img = av.render(int(w * rk), int(h * rk), full_body=fr == "full")
         if rk < 1.0:
             img = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR)
         # background: you are never visible behind the avatar

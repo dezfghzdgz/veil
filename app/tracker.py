@@ -183,6 +183,7 @@ class HeadState:
     face_pts3: np.ndarray | None = None  # 478x3 (x px, y px, depth px)
     blend: dict | None = None     # 52 face blendshapes (mouth, eyes, brows)
     body: dict | None = None      # body-model 3D points (metres, camera axes)
+    hands: dict | None = None     # {"l"/"r": {"img": 21x2 px, "world": 21x3 m}}
     locked: bool = False          # True only when face or body actually sees the head this frame
     seg: np.ndarray | None = None # person mask 0..255 (uint8), set by the engine when needed
 
@@ -217,7 +218,7 @@ QUALITY = {
 class HeadTracker:
     def __init__(self, face_model: str | None, pose_model_full: str | None,
                  pose_model_lite: str | None = None, quality="max",
-                 hold_seconds=1.5, smoothing=0.5):
+                 hold_seconds=1.5, smoothing=0.5, hand_model: str | None = None):
         self.quality = quality
         self.hold_seconds = hold_seconds
         self.set_smoothing(smoothing)
@@ -225,8 +226,20 @@ class HeadTracker:
         self.pose = None
         self._last_ts = -1
         self.learn = None
+        self.hands = None
+        self.want_hands = False
         if face_model:
             self._init_detectors(face_model, pose_model_full, pose_model_lite)
+            if hand_model:
+                try:
+                    from mediapipe.tasks.python import BaseOptions, vision
+                    self.hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+                        base_options=BaseOptions(model_asset_path=hand_model),
+                        running_mode=vision.RunningMode.VIDEO, num_hands=2,
+                        min_hand_detection_confidence=0.45, min_hand_presence_confidence=0.45,
+                        min_tracking_confidence=0.45))
+                except Exception:
+                    self.hands = None
         self.reset()
 
     # ---------------------------------------------------------------- setup
@@ -284,7 +297,7 @@ class HeadTracker:
             f.reset()
 
     def close(self):
-        for d in (self.face, self.pose):
+        for d in (self.face, self.pose, self.hands):
             try:
                 d and d.close()
             except Exception:
@@ -312,6 +325,26 @@ class HeadTracker:
             pose_world["_vis"] = {k: pose_kp[k][1] for k in pose_kp}
         return pose_kp, pose_world
 
+    def _match_hands(self, res, pose_kp, w, h):
+        """Which detected hand is the left / right one (by the body model's wrists)."""
+        out = {}
+        if not res or not res.hand_landmarks:
+            return out
+        for i, lm in enumerate(res.hand_landmarks):
+            img = np.array([(p.x * w, p.y * h) for p in lm])
+            world = np.array([(p.x, p.y, p.z) for p in res.hand_world_landmarks[i]]) if res.hand_world_landmarks else None
+            side = None
+            if pose_kp and "wrist_l" in pose_kp and "wrist_r" in pose_kp:
+                dl = np.linalg.norm(img[0] - pose_kp["wrist_l"][0])
+                dr = np.linalg.norm(img[0] - pose_kp["wrist_r"][0])
+                side = "l" if dl < dr else "r"
+            elif res.handedness:
+                # the label assumes a mirrored selfie picture - ours is not mirrored
+                side = "r" if res.handedness[i][0].category_name == "Left" else "l"
+            if side and world is not None and side not in out:
+                out[side] = {"img": img, "world": world}
+        return out
+
     def _detect(self, frame_bgr, ts_ms):
         """Face mesh and body model run at the same time (two threads)."""
         h, w = frame_bgr.shape[:2]
@@ -325,12 +358,14 @@ class HeadTracker:
             or not getattr(self, "_had_face", False)
             or abs(self.state.yaw_deg) > 35
         )
-        fut = None
+        fut = hfut = None
+        if not hasattr(self, "_pool"):
+            from concurrent.futures import ThreadPoolExecutor
+            self._pool = ThreadPoolExecutor(max_workers=2)
         if need_pose:
-            if not hasattr(self, "_pool"):
-                from concurrent.futures import ThreadPoolExecutor
-                self._pool = ThreadPoolExecutor(max_workers=1)
             fut = self._pool.submit(self._run_pose, img, ts_ms, w, h)
+        if self.hands is not None and self.want_hands:
+            hfut = self._pool.submit(self.hands.detect_for_video, img, ts_ms)
 
         fr = self.face.detect_for_video(img, ts_ms)
         if fr.face_landmarks:
@@ -349,6 +384,7 @@ class HeadTracker:
         else:
             pose_kp, pose_world = getattr(self, "_pose_cache", (None, None))
         self._last_world = pose_world
+        self._last_hands = self._match_hands(hfut.result(), pose_kp, w, h) if hfut is not None else None
         return face_kp, face_pts, pose_kp
 
     # ---------------------------------------------------------------- update
@@ -655,6 +691,15 @@ class HeadTracker:
             st.face_pts = st.face_pts3 = None
         st.blend = getattr(self, "_last_blend", None) if source == "face" else None
         st.body = pose_world
+        hands = getattr(self, "_last_hands", None)
+        if hands is not None:
+            now = t
+            self._hand_hold = getattr(self, "_hand_hold", {})
+            for k, v in hands.items():
+                self._hand_hold[k] = (now, v)
+            st.hands = {k: v for k, (tt, v) in self._hand_hold.items() if now - tt < 0.35}
+        else:
+            st.hands = None
         if self.learn is not None:
             self.learn.observe(st, pose_kp, pose_world, self.K)
         if st.face_pts is None:

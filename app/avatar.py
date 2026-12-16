@@ -52,6 +52,52 @@ def map_expressions(b):
     return e
 
 
+class ExprCalib:
+    """Learns the range of YOUR face (how far you open the mouth, how wide you
+    smile, how open your eyes are) and maps it to 0..1. Uses the face
+    blendshapes AND the geometry of the face mesh, whichever is stronger."""
+
+    def __init__(self):
+        self.lo, self.hi = {}, {}
+
+    def norm(self, k, v, min_range=0.25, lo0=0.0, hi0=None):
+        lo = self.lo.get(k, lo0)
+        hi = self.hi.get(k, lo0 + min_range if hi0 is None else hi0)
+        # neutral: slowly follows the lowest values; max: remembers peaks, slowly forgets
+        lo = lo + (v - lo) * (0.02 if v < lo + 0.05 else 0.003)
+        hi = max(hi * 0.9995 + lo * 0.0005, v)
+        self.lo[k], self.hi[k] = lo, hi
+        return float(np.clip((v - lo) / max(hi - lo, min_range), 0, 1))
+
+    def __call__(self, blend, face3):
+        e = map_expressions(blend or {})
+        b = blend or {}
+        if b:
+            e["blinkLeft"] = max(e["blinkLeft"], self.norm("bl", b.get("eyeBlinkLeft", 0)) ** 1.5)
+            e["blinkRight"] = max(e["blinkRight"], self.norm("br", b.get("eyeBlinkRight", 0)) ** 1.5)
+            e["aa"] = max(e["aa"], self.norm("jaw", b.get("jawOpen", 0), 0.3))
+            sm = (b.get("mouthSmileLeft", 0) + b.get("mouthSmileRight", 0)) / 2
+            e["happy"] = max(e["happy"], float(np.clip((self.norm("smile", sm, 0.3) - 0.2) / 0.8, 0, 1)))
+        if face3 is not None and len(face3) >= 468:
+            P = face3[:, :2]
+            d = lambda a, c: float(np.linalg.norm(P[a] - P[c]))
+            ear_l = d(386, 374) / max(d(263, 362), 1e-6)   # eye openness (person's left)
+            ear_r = d(159, 145) / max(d(33, 133), 1e-6)
+            mar = d(13, 14) / max(d(61, 291), 1e-6)         # mouth openness
+            wide = d(61, 291) / max(d(234, 454), 1e-6)      # smile width
+            # eyes: 1 = closed
+            ol = self.norm("ear_l", ear_l, 0.08, 0.12, 0.28)
+            orr = self.norm("ear_r", ear_r, 0.08, 0.12, 0.28)
+            e["blinkLeft"] = max(e["blinkLeft"], float(np.clip((0.45 - ol) / 0.35, 0, 1)))
+            e["blinkRight"] = max(e["blinkRight"], float(np.clip((0.45 - orr) / 0.35, 0, 1)))
+            e["aa"] = max(e["aa"], self.norm("mar", mar, 0.25, 0.02, 0.5) ** 0.9)
+            e["happy"] = max(e["happy"], float(np.clip((self.norm("wide", wide, 0.06, 0.36, 0.46) - 0.35) / 0.55, 0, 1)))
+        # laughing = mouth open + smiling at once
+        e["happy"] = max(e["happy"], min(e["aa"], e["happy"] + 0.3) if e["happy"] > 0.3 else 0.0)
+        # avoid blinking while smiling hard squints both eyes on some models: keep it natural
+        return e
+
+
 # ------------------------------------------------------------------ loading
 def _trs(n):
     if "matrix" in n:
@@ -368,7 +414,52 @@ class AvatarRenderer:
         q = mat_to_quat(R)
         self.q[bone] = slerp(self.q.get(bone, np.array([0, 0, 0, 1.0])), q, k)
 
-    def drive(self, head_R_cam=None, blend=None, body=None, t=0.0, smooth=0.55):
+    FINGERS = {"Thumb": [(1, 2), (2, 3), (3, 4)], "Index": [(5, 6), (6, 7), (7, 8)], "Middle": [(9, 10), (10, 11), (11, 12)],
+               "Ring": [(13, 14), (14, 15), (15, 16)], "Little": [(17, 18), (18, 19), (19, 20)]}
+
+    def _finger_bones(self, side, finger):
+        if finger == "Thumb":
+            names = ["Metacarpal", "Proximal", "Distal"] if self.vrm.version == 1 else ["Proximal", "Intermediate", "Distal"]
+        else:
+            names = ["Proximal", "Intermediate", "Distal"]
+        return [f"{side}{finger}{n}" for n in names]
+
+    def _drive_hand(self, side, s_, hand, S, smooth):
+        hb, G = self.vrm.bones, self.vrm.global_rest
+        F = np.diag([-1.0, 1.0, -1.0]) if self.flip else np.eye(3)
+        pos = lambda b: F @ G[hb[b]][:3, 3]
+        hand_b = f"{side}Hand"
+        need = [hand_b, f"{side}MiddleProximal", f"{side}IndexProximal", f"{side}LittleProximal"]
+        if not all(b in hb for b in need):
+            return
+        W = hand["world"]
+        tgt_dir = S @ (W[9] - W[0])
+        tgt_side = S @ (W[5] - W[17])
+        rest_dir = pos(f"{side}MiddleProximal") - pos(hand_b)
+        rest_side = pos(f"{side}IndexProximal") - pos(f"{side}LittleProximal")
+
+        def frame(d, sd):
+            d = d / (np.linalg.norm(d) + 1e-9)
+            sd = sd - d * (sd @ d)
+            sd = sd / (np.linalg.norm(sd) + 1e-9)
+            return np.column_stack([d, sd, np.cross(d, sd)])
+        Rh = frame(tgt_dir, tgt_side) @ frame(rest_dir, rest_side).T
+        self._set(hand_b, Rh, smooth)
+        for finger, pairs in self.FINGERS.items():
+            bones = self._finger_bones(side, finger)
+            if not all(b in hb for b in bones):
+                continue
+            for i, (a, b) in enumerate(pairs):
+                bone = bones[i]
+                if i + 1 < len(bones):
+                    rd = pos(bones[i + 1]) - pos(bone)
+                else:
+                    rd = pos(bone) - pos(bones[i - 1])
+                cur = Rh @ (rd / (np.linalg.norm(rd) + 1e-9))
+                tg = S @ (W[b] - W[a])
+                self._set(bone, shortest_arc(cur, tg) @ Rh, min(0.85, smooth + 0.2))
+
+    def drive(self, head_R_cam=None, blend=None, body=None, t=0.0, smooth=0.55, hands=None, face3=None):
         """head_R_cam: head rotation in camera coords (x right, y down, z away).
         body: dict of body-model world points (metres, camera axes) or None."""
         S = np.diag([1.0, -1.0, -1.0])
@@ -432,13 +523,21 @@ class AvatarRenderer:
                         self._set(f"{side}UpperLeg", shortest_arc(du, S @ (body[f"knee_{s_}"] - body[f"hip_{s_}"])), smooth)
                     if dl is not None:
                         self._set(f"{side}LowerLeg", shortest_arc(dl, S @ (body[f"ankle_{s_}"] - body[f"knee_{s_}"])), smooth)
+        # hands + fingers
+        if hands:
+            for side, s_ in (("left", "l"), ("right", "r")):
+                if s_ in hands:
+                    self._drive_hand(side, s_, hands[s_], S, smooth)
         # expressions
-        if blend:
-            e = map_expressions(blend)
+        if blend or face3 is not None:
+            if not hasattr(self, "calib"):
+                self.calib = ExprCalib()
+            e = self.calib(blend, face3)
             for k, v in e.items():
                 if k.startswith("_"):
                     continue
-                self.expr_w[k] = self.expr_w.get(k, 0.0) * 0.35 + float(v) * 0.65
+                fast = k.startswith("blink")      # blinks must be instant
+                self.expr_w[k] = self.expr_w.get(k, 0.0) * (0.1 if fast else 0.3) + float(v) * (0.9 if fast else 0.7)
             yaw = float(np.clip(e["_look_x"], -1, 1)) * 0.3
             pitch = float(np.clip(e["_look_y"], -1, 1)) * 0.2
             Re = cv2.Rodrigues(np.array([[-pitch], [yaw], [0.0]]))[0]

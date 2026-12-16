@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 def resource_dir():
@@ -40,6 +40,8 @@ MODELS = {
                   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"),
     "pose_lite": ("pose_landmarker_lite.task",
                   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"),
+    "hand": ("hand_landmarker.task",
+             "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"),
     "facedet": ("blaze_face_short_range.tflite",
                 "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite"),
     "seg": ("selfie_segmenter.tflite",
@@ -153,6 +155,7 @@ DEFAULTS = {
     "voice_agc": True,
     "voice_gate": 0.012,
     "auto_update": True,
+    "track_hands": True,
     "voice_in": None,
     "voice_out": None,
     "voice_monitor": False,

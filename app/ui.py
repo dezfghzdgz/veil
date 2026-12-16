@@ -658,6 +658,7 @@ class SettingsPage(QWidget):
         self._row(trk, tr("hold_forever"), self._check("hold_forever", rebuild=True), tr("hold_forever_help"))
         self._row(trk, tr("smoothing"), self._slider(0.0, 1.0, s["smoothing"], "smoothing"), tr("smoothing_help"))
         self._row(trk, tr("debug"), self._check("debug"), tr("debug_help"))
+        self._row(trk, tr("track_hands"), self._check("track_hands"), tr("track_hands_help"))
         lr = self.win.engine.learner
         self._row(trk, tr("learning"), self._check("learning", rebuild=True), tr("learning_help"))
         ls = QHBoxLayout()

@@ -207,6 +207,7 @@ T = {
         "p_tilt": "Tilt",
         "p_occlude": "Hide behind head",
         "p_framing": "Shot",
+        "auto": "Automatic",
         "bust": "Head & shoulders",
         "full": "Full body",
         "head_top": "Top of head",
@@ -231,6 +232,8 @@ T = {
         "update_fail": "Update failed - try again later.",
         "update_ask": "Veil {v} is available (you have {cur}).\n\nDownload and install now? Veil restarts by itself.",
         "update_downloading": "Downloading update…",
+        "track_hands": "Track hands & fingers",
+        "track_hands_help": "For 3D avatars: palm rotation and every finger.\nCosts a bit of CPU.",
         "move_up": "Move up", "move_down": "Move down", "remove": "Remove", "toggle": "Show / hide",
     },
     "cs": {
@@ -441,6 +444,7 @@ T = {
         "p_tilt": "Náklon",
         "p_occlude": "Schovat za hlavu",
         "p_framing": "Záběr",
+        "auto": "Automaticky",
         "bust": "Hlava a ramena",
         "full": "Celé tělo",
         "head_top": "Temeno",
@@ -465,6 +469,8 @@ T = {
         "update_fail": "Aktualizace se nepovedla - zkus to později.",
         "update_ask": "Je dostupný Veil {v} (máš {cur}).\n\nStáhnout a nainstalovat? Veil se sám restartuje.",
         "update_downloading": "Stahuji aktualizaci…",
+        "track_hands": "Sledovat ruce a prsty",
+        "track_hands_help": "Pro 3D avatary: natočení dlaně a každý prst.\nStojí trochu výkonu.",
         "move_up": "Nahoru", "move_down": "Dolů", "remove": "Odebrat", "toggle": "Zobrazit / skrýt",
     },
 }
