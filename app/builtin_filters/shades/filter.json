@@ -1,0 +1,16 @@
+{
+  "id": "shades",
+  "name": "Shades",
+  "type": "image",
+  "author": "Veil",
+  "tags": [
+    "fun"
+  ],
+  "params": {
+    "size": 1.25,
+    "anchor": "eyes",
+    "offset_y": 0.2,
+    "wrap": true
+  },
+  "image": "overlay.png"
+}

@@ -7,6 +7,9 @@ Filter types (filter.json "type"):
   noise          TV static over face / whole head
   visor          glowing band over the eyes
   image          your PNG pinned to the face (flat, or wrapped around the head)
+  bg_blur        blur everything behind you
+  bg_color       replace the background with a colour (+ optional scanlines / grid)
+  bg_image       replace the background with your picture
 """
 from __future__ import annotations
 
@@ -44,6 +47,7 @@ TYPE_PARAMS = {
         ("width", "p_width", "float", 0.5, 1.3),
         ("offset_y", "p_offset_y", "float", -4.0, 4.0),
         ("eyes", "p_eyes", "bool", 0, 1),
+        ("nose", "p_nose", "bool", 0, 1),
         ("color", "p_color", "color", 0, 0),
     ],
     "pixelate": [
@@ -63,6 +67,17 @@ TYPE_PARAMS = {
         ("glow", "p_glow", "float", 0.0, 1.0),
         ("color", "p_color", "color", 0, 0),
     ],
+    "bg_blur": [
+        ("strength", "p_strength", "float", 0.0, 1.0),
+    ],
+    "bg_color": [
+        ("color", "p_color", "color", 0, 0),
+        ("grid", "p_grid", "bool", 0, 1),
+        ("edge_glow", "p_edge_glow", "float", 0.0, 1.0),
+    ],
+    "bg_image": [
+        ("dim", "p_dim", "float", 0.0, 1.0),
+    ],
     "image": [
         ("size", "p_size", "float", 0.3, 2.5),
         ("offset_y", "p_offset_y", "float", -8.0, 8.0),
@@ -72,11 +87,14 @@ TYPE_PARAMS = {
 }
 
 DEFAULT_PARAMS = {
-    "glitch_censor": {"intensity": 0.55, "height": 1.0, "width": 1.0, "offset_y": 0.0, "eyes": True, "color": "#050505", "seed": 7},
+    "glitch_censor": {"intensity": 0.55, "height": 1.0, "width": 1.0, "offset_y": 0.0, "eyes": True, "nose": True, "color": "#050505", "seed": 7},
     "pixelate": {"strength": 0.6, "area": "face"},
     "blur": {"strength": 0.7, "area": "face"},
     "noise": {"strength": 0.8, "area": "face"},
     "visor": {"height": 1.0, "glow": 0.7, "color": "#18f0ff"},
+    "bg_blur": {"strength": 0.7},
+    "bg_color": {"color": "#0b0d1a", "grid": True, "edge_glow": 0.6, "glow_color": "#ff2bd6"},
+    "bg_image": {"dim": 0.0},
     "image": {"size": 1.0, "offset_y": 0.0, "anchor": "eyes", "wrap": True},
 }
 
@@ -260,9 +278,31 @@ class Layer:
 # ----------------------------------------------------------------------------
 # Geometry helpers
 # ----------------------------------------------------------------------------
+NOSE_IDX = [168, 6, 197, 195, 5, 4, 1, 19, 94, 2, 98, 327, 64, 294, 48, 278, 129, 358, 49, 279,
+            115, 344, 217, 437, 236, 456, 198, 420]
+
+
+def nose_poly(st, grow=1.3):
+    """Convex outline of the nose in pixels (generous, works for big noses)."""
+    if st.face_pts is not None:
+        p = st.face_pts[NOSE_IDX]
+    else:
+        if facing(st, np.array([[0, -1.5, -10.0]]), np.array([[0, 0, -1.0]]))[0] < -0.2:
+            return None
+        model = [(0, -3.6, -9.6), (-1.6, -2.4, -9.0), (1.6, -2.4, -9.0), (-2.4, 0.6, -8.8), (2.4, 0.6, -8.8),
+                 (0, 0.4, -12.2), (-1.2, 1.4, -10.6), (1.2, 1.4, -10.6), (0, 1.6, -10.0)]
+        p = st.project(model)
+    c = p.mean(axis=0)
+    p = c + (p - c) * grow
+    return cv2.convexHull(p.astype(np.float32)).reshape(-1, 2)
+
+
 def surface_point(theta, y, a=HEAD_A, b=HEAD_B):
     """Point on the head cylinder. theta=0 faces the camera when the head does."""
     return np.array([a * math.sin(theta), y, -b * math.cos(theta)])
+
+
+_sp = surface_point
 
 
 def surface_normal(theta, a=HEAD_A, b=HEAD_B):
@@ -372,19 +412,31 @@ def eye_polys(st: HeadState, scale=1.35):
 # ----------------------------------------------------------------------------
 # Renderer
 # ----------------------------------------------------------------------------
+BG_TYPES = ("bg_blur", "bg_color", "bg_image")
+
+
+def needs_segmentation(layers):
+    return any(L.enabled and L.fdef.type in BG_TYPES for L in layers)
+
+
 class Renderer:
     def __init__(self):
         self.t0 = time.monotonic()
 
     def render(self, frame, st: HeadState, layers: list[Layer]):
         out = frame.copy()
-        if not st.ok or st.alpha <= 0.01:
-            return out
         t = time.monotonic() - self.t0
         for L in layers:
             if not L.enabled or L.opacity <= 0:
                 continue
-            a = float(L.opacity) * st.alpha
+            if L.fdef.type in BG_TYPES:
+                a = float(L.opacity)
+                if st.seg is None:
+                    continue
+            else:
+                if not st.ok or st.alpha <= 0.01:
+                    continue
+                a = float(L.opacity) * st.alpha
             try:
                 fn = getattr(self, "_r_" + L.fdef.type)
                 fn(out, st, L.params, a, t, L)
@@ -425,6 +477,11 @@ class Renderer:
 
         mask = np.zeros((h, w), np.uint8)
         mids = (thetas[:-1] + thetas[1:]) / 2
+
+        def surface_point(th, y):
+            # wider than the head and with a bulge in front, so a nose
+            # (any size) stays behind the bar when you turn
+            return _sp(th, y, HEAD_A + 0.4, HEAD_B + 0.7 + 2.0 * math.exp(-(th / 0.45) ** 2))
         pts = np.array([surface_point(m, y_mid) for m in mids])
         nrm = np.array([surface_normal(m) for m in mids])
         vis = facing(st, pts, nrm)
@@ -441,6 +498,10 @@ class Renderer:
             c = q2.mean(axis=0)
             q2 = c + (q2 - c) * 1.04
             cv2.fillConvexPoly(mask, np.round(q2).astype(np.int32), 255, lineType=cv2.LINE_8)
+        if p.get("nose", True):
+            poly = nose_poly(st)
+            if poly is not None:
+                cv2.fillConvexPoly(mask, np.round(poly).astype(np.int32), 255, lineType=cv2.LINE_AA)
         if p.get("eyes", True):
             for poly in eye_polys(st):
                 cv2.fillPoly(mask, [np.round(poly).astype(np.int32)], 0, lineType=cv2.LINE_AA)
@@ -562,6 +623,64 @@ class Renderer:
         line = cv2.bitwise_and(line, mask)
         blend_color(out, col, line, a * 0.8)
 
+    # -------------------------------------------------------- background
+    @staticmethod
+    def _bg_mask(st, a):
+        """255 = background (inverted person mask), soft edges."""
+        inv = 255 - st.seg
+        return inv, a
+
+    def _r_bg_blur(self, out, st, p, a, t, L):
+        bgm, a = self._bg_mask(st, a)
+        s = float(p.get("strength", 0.7))
+        q = cv2.resize(out, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+        k = int(5 + 40 * s) | 1
+        q = cv2.GaussianBlur(q, (k, k), 0)
+        bl = cv2.resize(q, (out.shape[1], out.shape[0]), interpolation=cv2.INTER_LINEAR)
+        blend_mask(out, bl, bgm, a)
+
+    def _r_bg_color(self, out, st, p, a, t, L):
+        bgm, a = self._bg_mask(st, a)
+        h, w = out.shape[:2]
+        key = ("bgc", w, h, p.get("color"), bool(p.get("grid", True)))
+        if getattr(self, "_bg_cache_key", None) != key:
+            bg = np.zeros((h, w, 3), np.uint8)
+            bg[:] = hex_to_bgr(p.get("color", "#0b0d1a"))
+            if p.get("grid", True):
+                gc = tuple(min(255, c + 40) for c in hex_to_bgr(p.get("color", "#0b0d1a")))
+                step = max(24, w // 28)
+                for x in range(0, w, step):
+                    cv2.line(bg, (x, 0), (x, h), gc, 1)
+                for y in range(0, h, step):
+                    cv2.line(bg, (0, y), (w, y), gc, 1)
+                bg[::3] = (bg[::3] * 0.8).astype(np.uint8)
+            self._bg_cache_key, self._bg_cache = key, bg
+        blend_mask(out, self._bg_cache, bgm, a)
+        glow = float(p.get("edge_glow", 0.0))
+        if glow > 0:
+            q = cv2.resize(st.seg, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+            edge = cv2.morphologyEx(q, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+            edge = cv2.GaussianBlur(edge, (0, 0), 2)
+            edge = cv2.resize(edge, (w, h))
+            edge = cv2.bitwise_and(edge, bgm)
+            blend_color(out, hex_to_bgr(p.get("glow_color", "#ff2bd6")), np.clip(edge.astype(np.float32) * 2 * glow, 0, 255).astype(np.uint8), a)
+
+    def _r_bg_image(self, out, st, p, a, t, L):
+        img = L.fdef.load_image()
+        if img is None:
+            return
+        bgm, a = self._bg_mask(st, a)
+        h, w = out.shape[:2]
+        ih, iw = img.shape[:2]
+        s = max(w / iw, h / ih)
+        r = cv2.resize(img[..., :3], (int(iw * s + 1), int(ih * s + 1)), interpolation=cv2.INTER_AREA)
+        y0, x0 = (r.shape[0] - h) // 2, (r.shape[1] - w) // 2
+        bg = r[y0:y0 + h, x0:x0 + w]
+        dim = float(p.get("dim", 0.0))
+        if dim > 0:
+            bg = (bg * (1 - 0.8 * dim)).astype(np.uint8)
+        blend_mask(out, bg, bgm, a)
+
     # -------------------------------------------------------- image
     def _r_image(self, out, st, p, a, t, L):
         img = L.fdef.load_image()
@@ -660,6 +779,8 @@ def draw_dummy_head(w, h, st: HeadState, bg=(34, 30, 38)):
     yy, xx = np.mgrid[0:h, 0:w]
     v = 1 - 0.35 * (((xx - w / 2) / w) ** 2 + ((yy - h / 2) / h) ** 2) * 2
     img = (img * v[..., None]).astype(np.uint8)
+    if st is None:
+        return img
     # shoulders
     sh = st.project([(-22, 24, 2), (22, 24, 2), (26, 40, 2), (-26, 40, 2)])
     cv2.fillConvexPoly(img, np.round(sh).astype(np.int32), (70, 62, 78), cv2.LINE_AA)
@@ -703,9 +824,25 @@ def draw_dummy_head(w, h, st: HeadState, bg=(34, 30, 38)):
     return img
 
 
+def dummy_seg(img, w, h):
+    """Person mask for the dummy head (everything that differs from the empty backdrop)."""
+    empty = draw_dummy_head(w, h, None)
+    d = cv2.absdiff(img, empty).max(axis=2)
+    m = (d > 6).astype(np.uint8) * 255
+    m[int(h * 0.9):] = np.maximum(m[int(h * 0.9):], 0)
+    return cv2.GaussianBlur(m, (5, 5), 0)
+
+
 def make_thumbnail(renderer: Renderer, fdef: FilterDef, size=(320, 240), yaw=22.0):
     w, h = size
     st = dummy_state(w, h, yaw=yaw, dist=48.0)
     base = draw_dummy_head(w, h, st)
+    if fdef.type in BG_TYPES:
+        st.seg = dummy_seg(base, w, h)
+        # a little "room" behind the dummy so background filters show something
+        room = base.copy()
+        cv2.rectangle(room, (int(w * 0.06), int(h * 0.12)), (int(w * 0.3), int(h * 0.55)), (70, 110, 150), -1)
+        cv2.rectangle(room, (int(w * 0.72), int(h * 0.2)), (int(w * 0.95), int(h * 0.8)), (60, 140, 90), -1)
+        base = np.where(st.seg[..., None] > 128, base, room)
     layer = Layer(fdef=fdef, params=fdef.full_params())
     return renderer.render(base, st, [layer])

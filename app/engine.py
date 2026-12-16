@@ -1,18 +1,23 @@
-"""Camera -> tracker -> filters -> preview + virtual camera, on a background thread."""
+"""Camera -> adjustments -> tracker -> filters -> framing -> preview + virtual camera.
+
+Runs on a background thread. Every step is guarded: an error in one frame is
+logged and the loop carries on; repeated errors reopen the camera and rebuild
+the tracker instead of crashing the app.
+"""
 from __future__ import annotations
 
 import math
 import sys
-import threading
 import time
+import traceback
 
 import cv2
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
-from . import core
-from .filters import Renderer, draw_debug, draw_dummy_head, dummy_state
+from . import core, vcam
+from .filters import Renderer, draw_debug, draw_dummy_head, dummy_seg, dummy_state, needs_segmentation
 from .tracker import HeadTracker
 
 
@@ -31,28 +36,136 @@ def list_cameras():
 
 
 def open_camera(index, w, h, fps):
-    if sys.platform == "win32":
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-    else:
-        cap = cv2.VideoCapture(index)
-    if not cap.isOpened():
-        return None
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-    cap.set(cv2.CAP_PROP_FPS, fps)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always the newest frame = lower delay
-    ok, _ = cap.read()
-    if not ok:
-        cap.release()
-        return None
-    return cap
+    backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF] if sys.platform == "win32" else [cv2.CAP_ANY]
+    for be in backends:
+        try:
+            cap = cv2.VideoCapture(index, be)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+            cap.set(cv2.CAP_PROP_FPS, fps)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # newest frame = lower delay
+            ok, _ = cap.read()
+            if ok:
+                return cap
+            cap.release()
+        except Exception:
+            core.log("camera open failed", traceback.format_exc())
+    return None
+
+
+class Adjust:
+    """Brightness / contrast / saturation / low light / sharpen, cheap (LUT based)."""
+
+    def __init__(self):
+        self.key = None
+        self.lut = None
+
+    def apply(self, frame, s):
+        b = float(s.get("brightness", 0.0))
+        c = float(s.get("contrast", 1.0))
+        g = 0.6 if s.get("low_light") else 1.0
+        key = (b, c, g)
+        if key != self.key:
+            x = np.arange(256, dtype=np.float32) / 255.0
+            x = np.power(x, g)
+            x = (x - 0.5) * c + 0.5 + b * 0.35
+            self.lut = np.clip(x * 255, 0, 255).astype(np.uint8)
+            self.key = key
+        if key != (0.0, 1.0, 1.0):
+            frame = cv2.LUT(frame, self.lut)
+        sat = float(s.get("saturation", 1.0))
+        if abs(sat - 1.0) > 0.02:
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            hsv[..., 1] = cv2.convertScaleAbs(hsv[..., 1], alpha=sat)
+            frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        sh = float(s.get("sharpen", 0.0))
+        if sh > 0.02:
+            bl = cv2.GaussianBlur(frame, (0, 0), 1.6)
+            frame = cv2.addWeighted(frame, 1 + sh, bl, -sh, 0)
+        return frame
+
+
+class Framing:
+    """Digital zoom that follows your head (like 'Center Stage')."""
+
+    def __init__(self):
+        self.cx = self.cy = None
+
+    def apply(self, frame, st, s):
+        zoom = float(s.get("zoom", 1.0))
+        follow = bool(s.get("auto_frame", False))
+        if zoom <= 1.01 and not follow:
+            self.cx = None
+            return frame
+        h, w = frame.shape[:2]
+        zoom = max(zoom, 1.15) if follow else zoom
+        cw, ch = int(w / zoom), int(h / zoom)
+        tx, ty = w / 2, h / 2
+        if follow and st.ok:
+            p = st.project([(0, 1.0, 0)])[0]
+            if np.isfinite(p).all():
+                tx, ty = float(p[0]), float(p[1]) + ch * 0.08
+        if self.cx is None:
+            self.cx, self.cy = tx, ty
+        k = 0.08  # smooth camera move
+        self.cx += (tx - self.cx) * k
+        self.cy += (ty - self.cy) * k
+        x0 = int(np.clip(self.cx - cw / 2, 0, w - cw))
+        y0 = int(np.clip(self.cy - ch / 2, 0, h - ch))
+        return cv2.resize(frame[y0:y0 + ch, x0:x0 + cw], (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+class Segmenter:
+    def __init__(self, path):
+        from mediapipe.tasks.python import BaseOptions, vision
+        import mediapipe as mp
+        self.mp = mp
+        self.seg = vision.ImageSegmenter.create_from_options(vision.ImageSegmenterOptions(
+            base_options=BaseOptions(model_asset_path=path),
+            running_mode=vision.RunningMode.VIDEO,
+            output_confidence_masks=True,
+            output_category_mask=False,
+        ))
+        self.ts = 0
+        self.prev = None
+
+    def __call__(self, frame, st):
+        h, w = frame.shape[:2]
+        small = cv2.resize(frame, (256, int(256 * h / w)), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        self.ts += 33
+        res = self.seg.segment_for_video(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb), self.ts)
+        masks = res.confidence_masks
+        m = masks[-1].numpy_view().astype(np.float32)
+        if m.ndim == 3:
+            m = m[..., 0]
+        # some models output "background" - flip if the head area reads as background
+        if st is not None and st.ok:
+            p = st.project([(0, 0, 0)])[0] * (m.shape[1] / w)
+            x, y = int(np.clip(p[0], 0, m.shape[1] - 1)), int(np.clip(p[1], 0, m.shape[0] - 1))
+            if m[y, x] < 0.3 and m.mean() > 0.5:
+                m = 1 - m
+        if self.prev is not None and self.prev.shape == m.shape:
+            m = 0.6 * m + 0.4 * self.prev  # less flicker
+        self.prev = m
+        mm = cv2.resize((m * 255).astype(np.uint8), (w, h), interpolation=cv2.INTER_LINEAR)
+        return cv2.GaussianBlur(mm, (7, 7), 0)
+
+    def close(self):
+        try:
+            self.seg.close()
+        except Exception:
+            pass
 
 
 class Engine(QThread):
     frame_ready = Signal(QImage)
     stats = Signal(dict)
-    status = Signal(str, str)      # kind (info|loading|error|ok), text key or message
+    status = Signal(str, str)      # kind (info|loading|error|ok), key[:extra]
     progress = Signal(str, float)
 
     def __init__(self, settings, layers_provider):
@@ -62,53 +175,88 @@ class Engine(QThread):
         self.running = True
         self._reopen = True
         self._rebuild = True
-        self._lock = threading.Lock()
+        self._vcam_reset = False
         self.renderer = Renderer()
+        self.adjust = Adjust()
+        self.framing = Framing()
         self.vcam = None
-        self.vcam_error = None
+        self.vcam_blocked = False
         self.demo = False
+        self.segmenter = None
 
-    # called from the UI thread
     def request_reopen(self):
         self._reopen = True
 
     def request_rebuild(self):
         self._rebuild = True
 
+    def request_vcam_reset(self):
+        self.vcam_blocked = False
+        self._vcam_reset = True
+
     def stop(self):
         self.running = False
-        self.wait(3000)
+        self.wait(4000)
 
     # ------------------------------------------------------------------
-    def _vcam_sync(self, w, h, fps):
-        want = bool(self.settings.get("vcam"))
-        if want and self.vcam is None:
-            try:
-                import pyvirtualcam
-                self.vcam = pyvirtualcam.Camera(width=w, height=h, fps=fps, fmt=pyvirtualcam.PixelFormat.BGR,
-                                                print_fps=False)
-                self.vcam_error = None
-                self.status.emit("ok", "vcam_on:" + self.vcam.device)
-            except Exception as e:
-                self.vcam = None
-                self.settings["vcam"] = False
-                self.vcam_error = str(e)
-                self.status.emit("error", "vcam_fail:" + str(e))
-        elif self.vcam is not None and (not want or self.vcam.width != w or self.vcam.height != h):
+    def _close_vcam(self):
+        if self.vcam is not None:
             try:
                 self.vcam.close()
             except Exception:
                 pass
-            self.vcam = None
+        self.vcam = None
+
+    def _vcam_sync(self, w, h, fps):
+        want = bool(self.settings.get("vcam")) and not self.vcam_blocked
+        if self._vcam_reset:
+            self._vcam_reset = False
+            self._close_vcam()
+        if want and self.vcam is None:
+            backend = self.settings.get("vcam_backend", "veil")
+            try:
+                self.vcam = vcam.open_camera(backend, w, h, fps)
+                self.status.emit("ok", "vcam_on:" + self.vcam.device)
+            except PermissionError:
+                self.vcam_blocked = True
+                self.status.emit("info", "vcam_register")
+            except Exception as e:
+                self.vcam_blocked = True
+                core.log("vcam failed", traceback.format_exc())
+                self.status.emit("error", f"vcam_fail:{backend}:{e}")
+        elif self.vcam is not None and (not want or self.vcam.width != w - w % 4 and self.vcam.width != w):
+            self._close_vcam()
             if not want:
                 self.status.emit("info", "vcam_off")
 
+    def _build_tracker(self, paths, old):
+        if old:
+            old.close()
+        s = self.settings
+        hold = 1e9 if s.get("hold_forever") else float(s.get("hold_seconds", 1.5))
+        try:
+            if paths.get("face"):
+                return HeadTracker(paths["face"], paths.get("pose_full"), paths.get("pose_lite"),
+                                   quality=s.get("quality", "max"), hold_seconds=hold,
+                                   smoothing=float(s.get("smoothing", 0.5)))
+        except Exception as e:
+            core.log("tracker failed", traceback.format_exc())
+            self.status.emit("error", "tracker_fail:" + str(e))
+        return HeadTracker(None, None, hold_seconds=hold)
+
     def run(self):
-        # 1) models
+        try:
+            self._run()
+        except Exception:
+            core.log("engine crashed", traceback.format_exc())
+            self.status.emit("error", "engine_crash")
+
+    def _run(self):
         self.status.emit("loading", "loading_models")
         try:
             paths = core.ensure_models(lambda t, p: self.progress.emit(t, p))
         except Exception as e:
+            core.log("models", traceback.format_exc())
             self.status.emit("error", "models_fail:" + str(e))
             paths = {k: core.model_path(k) for k in core.MODELS}
 
@@ -116,97 +264,109 @@ class Engine(QThread):
         cap = None
         fps_t, fps_n, fps = time.monotonic(), 0, 0.0
         demo_t0 = time.monotonic()
+        errors = 0
         while self.running:
-            s = self.settings
-            w, h = (int(x) for x in s.get("resolution", "1280x720").split("x"))
-            target_fps = int(s.get("fps", 30))
+            try:
+                s = self.settings
+                w, h = (int(x) for x in s.get("resolution", "1280x720").split("x"))
+                target_fps = int(s.get("fps", 30))
 
-            if self._rebuild or tracker is None:
-                self._rebuild = False
-                if tracker:
-                    tracker.close()
-                try:
-                    if paths.get("face"):
-                        tracker = HeadTracker(paths["face"], paths.get("pose_full"), paths.get("pose_lite"),
-                                              quality=s.get("quality", "max"),
-                                              hold_seconds=float(s.get("hold_seconds", 1.5)),
-                                              smoothing=float(s.get("smoothing", 0.5)))
-                    else:
-                        tracker = HeadTracker(None, None)
-                except Exception as e:
-                    self.status.emit("error", "tracker_fail:" + str(e))
-                    tracker = HeadTracker(None, None)
+                if self._rebuild or tracker is None:
+                    self._rebuild = False
+                    tracker = self._build_tracker(paths, tracker)
 
-            if self._reopen:
-                self._reopen = False
-                if cap:
-                    cap.release()
-                self.status.emit("loading", "opening_camera")
-                cap = open_camera(int(s.get("camera_index", 0)), w, h, target_fps)
-                self.demo = cap is None
-                tracker.reset()
-                self.status.emit("error" if self.demo else "ok", "no_camera" if self.demo else "camera_ok")
+                if self._reopen:
+                    self._reopen = False
+                    if cap:
+                        cap.release()
+                    self.status.emit("loading", "opening_camera")
+                    cap = open_camera(int(s.get("camera_index", 0)), w, h, target_fps)
+                    self.demo = cap is None
+                    tracker.reset()
+                    self.status.emit("error" if self.demo else "ok", "no_camera" if self.demo else "camera_ok")
 
-            t0 = time.perf_counter()
-            if self.demo:
-                # no camera: animated dummy head so filters can still be tried
-                time.sleep(1 / 30)
-                tt = time.monotonic() - demo_t0
-                st = dummy_state(w, h, yaw=75 * math.sin(tt * 0.9), pitch=-6 + 6 * math.sin(tt * 0.7),
-                                 roll=6 * math.sin(tt * 0.5), dist=62)
-                frame = draw_dummy_head(w, h, st)
-            else:
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    self.status.emit("error", "camera_lost")
-                    time.sleep(0.5)
+                t0 = time.perf_counter()
+                seg_needed = needs_segmentation(self.layers_provider())
+                if self.demo:
+                    time.sleep(1 / 30)
+                    tt = time.monotonic() - demo_t0
+                    st = dummy_state(w, h, yaw=170 * math.sin(tt * 0.6), pitch=-6 + 6 * math.sin(tt * 0.7),
+                                     roll=6 * math.sin(tt * 0.5), dist=62)
+                    frame = draw_dummy_head(w, h, st)
+                    st.seg = dummy_seg(frame, w, h) if seg_needed else None
+                else:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        self.status.emit("error", "camera_lost")
+                        time.sleep(0.5)
+                        self._reopen = True
+                        continue
+                    h, w = frame.shape[:2]
+                    frame = self.adjust.apply(frame, s)
+                    st = tracker.update(frame)
+                    st.seg = None
+                    if seg_needed and paths.get("seg"):
+                        try:
+                            if self.segmenter is None:
+                                self.segmenter = Segmenter(paths["seg"])
+                            st.seg = self.segmenter(frame, st)
+                        except Exception:
+                            core.log("segmentation", traceback.format_exc())
+                            st.seg = None
+
+                out = self.renderer.render(frame, st, self.layers_provider())
+                out = self.framing.apply(out, st, s)
+                proc_ms = (time.perf_counter() - t0) * 1000
+
+                # virtual camera (what Discord / Teams / OBS see)
+                self._vcam_sync(w, h, target_fps)
+                if self.vcam is not None:
+                    try:
+                        self.vcam.send(cv2.flip(out, 1) if s.get("mirror_output") else out)
+                    except Exception as e:
+                        core.log("vcam send", traceback.format_exc())
+                        self._close_vcam()
+                        self.vcam_blocked = True
+                        self.status.emit("error", f"vcam_fail:{s.get('vcam_backend', 'veil')}:{e}")
+
+                # preview
+                prev = out
+                if s.get("debug"):
+                    prev = out.copy()
+                    draw_debug(prev, st)
+                if s.get("mirror_preview", True):
+                    prev = cv2.flip(prev, 1)
+                if prev.shape[1] > 960:
+                    sc = 960 / prev.shape[1]
+                    prev = cv2.resize(prev, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+                rgb = cv2.cvtColor(prev, cv2.COLOR_BGR2RGB)
+                img = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
+                self.frame_ready.emit(img)
+
+                fps_n += 1
+                now = time.monotonic()
+                if now - fps_t >= 0.5:
+                    fps = fps_n / (now - fps_t)
+                    fps_n, fps_t = 0, now
+                    conn = self.vcam.connected() if self.vcam is not None else None
+                    self.stats.emit({"fps": fps, "ms": proc_ms, "source": st.source if st.ok else "none",
+                                     "yaw": st.yaw_deg if st.ok else 0.0, "demo": self.demo,
+                                     "vcam": self.vcam is not None, "vcam_connected": conn,
+                                     "size": f"{w}x{h}"})
+                errors = 0
+            except Exception:
+                errors += 1
+                core.log(f"frame error #{errors}", traceback.format_exc())
+                time.sleep(0.02)
+                if errors in (30, 120):
+                    self.status.emit("error", "recovering")
                     self._reopen = True
-                    continue
-                if frame.shape[1] != w or frame.shape[0] != h:
-                    w, h = frame.shape[1], frame.shape[0]
-                st = tracker.update(frame)
-
-            layers = self.layers_provider()
-            out = self.renderer.render(frame, st, layers)
-            proc_ms = (time.perf_counter() - t0) * 1000
-
-            # virtual camera (what Discord / Teams / OBS see)
-            self._vcam_sync(w, h, target_fps)
-            if self.vcam is not None:
-                try:
-                    send = cv2.flip(out, 1) if s.get("mirror_output") else out
-                    self.vcam.send(send)
-                except Exception as e:
-                    self.status.emit("error", "vcam_fail:" + str(e))
-                    self.vcam = None
-                    self.settings["vcam"] = False
-
-            # preview
-            prev = out
-            if s.get("debug"):
-                prev = out.copy()
-                draw_debug(prev, st)
-            if s.get("mirror_preview", True):
-                prev = cv2.flip(prev, 1)
-            if prev.shape[1] > 960:
-                sc = 960 / prev.shape[1]
-                prev = cv2.resize(prev, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
-            rgb = cv2.cvtColor(prev, cv2.COLOR_BGR2RGB)
-            img = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
-            self.frame_ready.emit(img)
-
-            fps_n += 1
-            now = time.monotonic()
-            if now - fps_t >= 0.5:
-                fps = fps_n / (now - fps_t)
-                fps_n, fps_t = 0, now
-                self.stats.emit({"fps": fps, "ms": proc_ms, "source": st.source if st.ok else "none",
-                                 "yaw": st.yaw_deg if st.ok else 0.0, "demo": self.demo,
-                                 "vcam": self.vcam is not None, "size": f"{w}x{h}"})
+                    self._rebuild = True
 
         if cap:
             cap.release()
-        if self.vcam:
-            self.vcam.close()
+        self._close_vcam()
         if tracker:
             tracker.close()
+        if self.segmenter:
+            self.segmenter.close()

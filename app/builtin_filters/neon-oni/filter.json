@@ -1,0 +1,17 @@
+{
+  "id": "neon-oni",
+  "name": "Neon Oni",
+  "type": "image",
+  "author": "Veil",
+  "tags": [
+    "cyberpunk",
+    "fun"
+  ],
+  "params": {
+    "size": 1.15,
+    "anchor": "face",
+    "offset_y": -0.8,
+    "wrap": true
+  },
+  "image": "overlay.png"
+}

@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 def resource_dir():
@@ -40,7 +40,22 @@ MODELS = {
                   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"),
     "pose_lite": ("pose_landmarker_lite.task",
                   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"),
+    "seg": ("selfie_segmenter.tflite",
+            "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite"),
 }
+LOG_FILE = os.path.join(data_dir(), "veil.log")
+
+
+def log(title, text=""):
+    """Append to veil.log (kept under ~1 MB)."""
+    try:
+        if os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 1_000_000:
+            os.replace(LOG_FILE, LOG_FILE + ".old")
+        import time as _t
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{_t.strftime('%Y-%m-%d %H:%M:%S')}] {title}\n{text}\n")
+    except Exception:
+        pass
 
 
 def model_path(key):
@@ -60,25 +75,34 @@ def ensure_models(progress=None):
     for i, key in enumerate(keys):
         if model_path(key):
             continue
-        fn, url = MODELS[key]
-        tmp = os.path.join(out_dir, fn + ".part")
-        if progress:
-            progress(f"Downloading {fn}", i / len(keys))
-        with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
-            total = int(r.headers.get("Content-Length") or 0)
-            done = 0
-            while True:
-                chunk = r.read(1 << 16)
-                if not chunk:
-                    break
-                f.write(chunk)
-                done += len(chunk)
-                if progress and total:
-                    progress(f"Downloading {fn}", (i + done / total) / len(keys))
-        os.replace(tmp, os.path.join(out_dir, fn))
+        try:
+            _download(key, out_dir, i, len(keys), progress)
+        except Exception as e:
+            log("model download failed: " + key, repr(e))
+            if key == "face":
+                raise
     if progress:
         progress("Ready", 1.0)
     return {k: model_path(k) for k in keys}
+
+
+def _download(key, out_dir, i, n, progress):
+    fn, url = MODELS[key]
+    tmp = os.path.join(out_dir, fn + ".part")
+    if progress:
+        progress(f"Downloading {fn}", i / n)
+    with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress and total:
+                progress(f"Downloading {fn}", (i + done / total) / n)
+    os.replace(tmp, os.path.join(out_dir, fn))
 
 
 DEFAULTS = {
@@ -92,6 +116,15 @@ DEFAULTS = {
     "mirror_output": False,
     "debug": False,
     "vcam": False,
+    "vcam_backend": "veil",     # veil | obs
+    "hold_forever": False,
+    "brightness": 0.0,
+    "contrast": 1.0,
+    "saturation": 1.0,
+    "sharpen": 0.0,
+    "low_light": False,
+    "zoom": 1.0,
+    "auto_frame": False,
     "language": "en",
     "accent": "#8b5cf6",
     "layers": [],               # [{id, params, opacity, enabled}]

@@ -1,0 +1,13 @@
+{
+  "id": "background-blur",
+  "name": "Background Blur",
+  "type": "bg_blur",
+  "author": "Veil",
+  "tags": [
+    "privacy",
+    "background"
+  ],
+  "params": {
+    "strength": 0.75
+  }
+}

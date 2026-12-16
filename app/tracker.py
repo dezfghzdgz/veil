@@ -64,6 +64,10 @@ POSE_IDX = {
     "mouth_l": 9,
     "mouth_r": 10,
 }
+BODY_IDX = {"shoulder_l": 11, "shoulder_r": 12}
+MIRROR = {"eye_l": "eye_r", "eye_r": "eye_l", "ear_l": "ear_r", "ear_r": "ear_l",
+          "mouth_l": "mouth_r", "mouth_r": "mouth_l", "shoulder_l": "shoulder_r", "shoulder_r": "shoulder_l"}
+RY180 = np.diag([-1.0, 1.0, -1.0])
 
 
 # --------------------------------------------------------------------------
@@ -144,6 +148,20 @@ def rot_angle_between(rv1, rv2):
     return math.degrees(math.acos(max(-1.0, min(1.0, c))))
 
 
+def rot_delta(rv_from, rv_to):
+    """Angular change (axis*angle, camera frame) that turns rv_from into rv_to."""
+    R1 = cv2.Rodrigues(np.asarray(rv_from, dtype=np.float64).reshape(3, 1))[0]
+    R2 = cv2.Rodrigues(np.asarray(rv_to, dtype=np.float64).reshape(3, 1))[0]
+    return cv2.Rodrigues(R2 @ R1.T)[0].reshape(3)
+
+
+def rot_apply(omega, rv):
+    """Turn pose rv by the angular change omega."""
+    Rd = cv2.Rodrigues(np.asarray(omega, dtype=np.float64).reshape(3, 1))[0]
+    R = cv2.Rodrigues(np.asarray(rv, dtype=np.float64).reshape(3, 1))[0]
+    return cv2.Rodrigues(Rd @ R)[0].reshape(3)
+
+
 def camera_matrix(w, h, hfov_deg=60.0):
     f = (w / 2) / math.tan(math.radians(hfov_deg) / 2)
     return np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]], dtype=np.float64)
@@ -159,6 +177,7 @@ class HeadState:
     alpha: float = 0.0            # 0..1 visibility (fades out when truly lost)
     face_pts: np.ndarray | None = None  # 478x2 pixel landmarks when the face mesh is valid
     keypoints: dict | None = None # model key -> (x, y) pixel used this frame (debug)
+    seg: np.ndarray | None = None # person mask 0..255 (uint8), set by the engine when needed
 
     @property
     def yaw_deg(self):
@@ -279,16 +298,21 @@ class HeadTracker:
             or face_kp is None
             or abs(self.state.yaw_deg) > 35
         )
+        pose_world = None
         if need_pose:
             pr = self.pose.detect_for_video(img, ts_ms)
             if pr.pose_landmarks:
                 lm = pr.pose_landmarks[0]
                 pose_kp = {}
-                for k, i in POSE_IDX.items():
+                for k, i in list(POSE_IDX.items()) + list(BODY_IDX.items()):
                     p = lm[i]
                     vis = min(getattr(p, "visibility", 1.0) or 0.0, getattr(p, "presence", 1.0) or 1.0)
-                    if 0 <= p.x <= 1 and 0 <= p.y <= 1:
+                    if -0.2 <= p.x <= 1.2 and -0.2 <= p.y <= 1.2:
                         pose_kp[k] = (np.array([p.x * w, p.y * h]), float(vis))
+                if getattr(pr, "pose_world_landmarks", None):
+                    wl = pr.pose_world_landmarks[0]
+                    pose_world = {k: np.array([wl[i].x, wl[i].y, wl[i].z]) for k, i in POSE_IDX.items()}
+        self._last_world = pose_world
         return face_kp, face_pts, pose_kp
 
     # ---------------------------------------------------------------- update
@@ -306,7 +330,8 @@ class HeadTracker:
             face_kp, face_pts, pose_kp = self._detect(frame_bgr, ts_ms)
         else:
             face_kp = face_pts = pose_kp = None
-        st = self.update_from_keypoints(face_kp, face_pts, pose_kp, ts_ms / 1000.0, gray, (w, h))
+        st = self.update_from_keypoints(face_kp, face_pts, pose_kp, ts_ms / 1000.0, gray, (w, h),
+                                        pose_world=getattr(self, "_last_world", None))
         return st
 
     def _solve(self, kp: dict, use_guess: bool):
@@ -340,6 +365,67 @@ class HeadTracker:
             return None
         return rv, tv, err
 
+    def _solve_body3d(self, pose_kp, world, dt, face_seen=False):
+        """Full 360° head pose from the body model's 3D landmarks.
+
+        The body model sometimes mixes up front and back (it then 'sees' a face
+        on the back of the head). Both readings are built and the one closest
+        to where the head was a moment ago wins."""
+        keys = [k for k in POSE_IDX if k in world and k in pose_kp and k in MODEL]
+        if len(keys) < 4:
+            return None
+        M = np.array([MODEL[k] for k in keys])
+        W = np.array([world[k] for k in keys]) * 100.0
+        Mc, Wc = M - M.mean(axis=0), W - W.mean(axis=0)
+        U, _, Vt = np.linalg.svd(Mc.T @ Wc)
+        d = np.sign(np.linalg.det(Vt.T @ U.T)) or 1.0
+        R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
+        cands = [(R, False), (R @ RY180, True)]
+
+        def fit(Rc, mirrored):
+            P, Q = [], []
+            for k in keys:
+                src = MIRROR.get(k, k) if mirrored else k
+                if src not in pose_kp:
+                    continue
+                P.append(pose_kp[src][0])
+                Q.append((Rc @ np.array(MODEL[k]))[:2])
+            P, Q = np.array(P), np.array(Q)
+            if len(P) < 3:
+                return None
+            pm, qm = P.mean(axis=0), Q.mean(axis=0)
+            den = np.sum((Q - qm) ** 2)
+            if den > 6.0:
+                k_ = np.sum((P - pm) * (Q - qm)) / den
+                z = self.K[0, 0] / k_ if k_ > 1e-3 else None
+            else:
+                z = None
+            if z is None or not (15 < z < 400):
+                z = float(self.raw_tvec[2]) if self.raw_tvec is not None else 70.0
+            k_ = self.K[0, 0] / z
+            c = pm - k_ * qm
+            tv = np.array([(c[0] - self.K[0, 2]) * z / self.K[0, 0], (c[1] - self.K[1, 2]) * z / self.K[1, 1], z])
+            return cv2.Rodrigues(Rc)[0].reshape(3), tv
+
+        if self.raw_rvec is not None:
+            pred = rot_apply(self.vel_r * dt, self.raw_rvec)
+            Rc, mir = min(cands, key=lambda c: rot_angle_between(pred, cv2.Rodrigues(c[0])[0]))
+        else:
+            # no history: the face detector sees faces up to ~60°, so if it sees
+            # nothing, the reading that faces the camera is the wrong one
+            def turn(Rc):
+                f = Rc @ np.array([0, 0, -1.0])
+                return math.degrees(math.acos(np.clip(-f[2], -1, 1)))
+            if not face_seen:
+                ok = [c for c in cands if turn(c[0]) > 55]
+                Rc, mir = ok[0] if len(ok) == 1 else min(cands, key=lambda c: turn(c[0]))
+            else:
+                Rc, mir = min(cands, key=lambda c: turn(c[0]))
+        res = fit(Rc, mir)
+        if res is None:
+            return None
+        return res[0], res[1], 0.0
+
     def _accept(self, rv, tv, t):
         """Reject sudden flips (PnP ambiguity) unless they persist for a few frames."""
         if self.raw_rvec is not None and self.last_good_t is not None and t - self.last_good_t < 0.5:
@@ -350,7 +436,7 @@ class HeadTracker:
         self.rejects = 0
         return True
 
-    def update_from_keypoints(self, face_kp, face_pts, pose_kp, t, gray=None, size=None):
+    def update_from_keypoints(self, face_kp, face_pts, pose_kp, t, gray=None, size=None, pose_world=None):
         """Fuse detections into one head pose. Usable without MediaPipe (tests)."""
         if self.K is None and size is not None:
             self.K = camera_matrix(*size)
@@ -369,10 +455,14 @@ class HeadTracker:
             if solved:
                 source, kp_used = "face", kp
 
-        # 2) body keypoints (profile / looking away)
+        # 2) body (profile, looking away, back to the camera)
         if solved is None and pose_kp:
-            kp = {k: v[0] for k, v in pose_kp.items() if v[1] > 0.5}
-            solved = self._solve(kp, use_guess=True)
+            kp = {k: v[0] for k, v in pose_kp.items() if k in MODEL and v[1] > 0.6}
+            if pose_world:
+                solved = self._solve_body3d(pose_kp, pose_world, dt, face_seen=face_kp is not None)
+                kp = {k: v[0] for k, v in pose_kp.items() if k in MODEL}
+            elif len(kp) >= 5:
+                solved = self._solve(kp, use_guess=True)
             if solved:
                 source, kp_used = "body", kp
             elif len(kp) >= 1 and self.raw_tvec is not None:
@@ -387,7 +477,7 @@ class HeadTracker:
             if self._accept(rv, tv, t):
                 if self.raw_tvec is not None:
                     self.vel_t = 0.6 * self.vel_t + 0.4 * (tv - self.raw_tvec) / dt
-                    self.vel_r = 0.6 * self.vel_r + 0.4 * (rv - self.raw_rvec) / dt
+                    self.vel_r = 0.6 * self.vel_r + 0.4 * rot_delta(self.raw_rvec, rv) / dt
                 self.raw_rvec, self.raw_tvec = rv, tv
             else:
                 # we still see the head - keep rotation, follow its position
@@ -405,7 +495,7 @@ class HeadTracker:
                 since = t - (self.last_good_t or t)
                 decay = max(0.0, 1.0 - since / max(self.hold_seconds, 0.1))
                 self.raw_tvec = self.raw_tvec + self.vel_t * dt * decay
-                self.raw_rvec = self.raw_rvec + self.vel_r * dt * decay * 0.5
+                self.raw_rvec = rot_apply(self.vel_r * dt * decay * 0.5, self.raw_rvec)
                 self.vel_t *= 0.85
                 self.vel_r *= 0.85
 

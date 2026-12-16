@@ -1,0 +1,16 @@
+{
+  "id": "cyber-room",
+  "name": "Cyber Room",
+  "type": "bg_color",
+  "author": "Veil",
+  "tags": [
+    "cyberpunk",
+    "background"
+  ],
+  "params": {
+    "color": "#0b0d1a",
+    "grid": true,
+    "edge_glow": 0.7,
+    "glow_color": "#ff2bd6"
+  }
+}

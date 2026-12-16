@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import traceback
 
 import cv2
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
@@ -359,7 +360,10 @@ class LivePage(QWidget):
         self.chip_fps.setText(f"{s.get('fps', 0):.0f} fps")
         self.chip_ms.setText(f"{s.get('ms', 0):.0f} ms")
         self.chip_vcam.setObjectName("chipOn" if s.get("vcam") else "chip")
-        self.chip_vcam.setText(("● " if s.get("vcam") else "○ ") + tr("vcam"))
+        txt = tr("vcam")
+        if s.get("vcam") and s.get("vcam_connected"):
+            txt += " · " + tr("in_use")
+        self.chip_vcam.setText(("● " if s.get("vcam") else "○ ") + txt)
         self.chip_vcam.style().unpolish(self.chip_vcam)
         self.chip_vcam.style().polish(self.chip_vcam)
 
@@ -403,7 +407,7 @@ class FilterCard(QFrame):
 
 
 class LibraryPage(QWidget):
-    TAGS = ["all", "censor", "cyberpunk", "fun", "privacy", "mine"]
+    TAGS = ["all", "censor", "cyberpunk", "fun", "privacy", "background", "mine"]
 
     def __init__(self, win):
         super().__init__()
@@ -543,6 +547,22 @@ class SettingsPage(QWidget):
         fps.currentIndexChanged.connect(lambda i: self._set("fps", fps.itemData(i), reopen=True))
         self._row(cam, tr("fps"), fps)
 
+        # image
+        im = self._section(lay, "image", tr("picture"))
+        self._row(im, tr("brightness"), self._slider(-1.0, 1.0, s["brightness"], "brightness", live=True))
+        self._row(im, tr("contrast"), self._slider(0.5, 1.5, s["contrast"], "contrast", live=True))
+        self._row(im, tr("saturation"), self._slider(0.0, 2.0, s["saturation"], "saturation", live=True))
+        self._row(im, tr("sharpen"), self._slider(0.0, 1.0, s["sharpen"], "sharpen", live=True))
+        self._row(im, tr("low_light"), self._check("low_light"), tr("low_light_help"))
+        self._row(im, tr("zoom"), self._slider(1.0, 2.5, s["zoom"], "zoom", live=True))
+        self._row(im, tr("auto_frame"), self._check("auto_frame"), tr("auto_frame_help"))
+        reset = QPushButton(tr("reset_picture"))
+        reset.clicked.connect(self._reset_picture)
+        rr = QHBoxLayout()
+        rr.addStretch()
+        rr.addWidget(reset)
+        im.addLayout(rr)
+
         # tracking
         trk = self._section(lay, "eye", tr("tracking"))
         q = QComboBox()
@@ -551,13 +571,29 @@ class SettingsPage(QWidget):
         q.setCurrentIndex(max(0, q.findData(s["quality"])))
         q.currentIndexChanged.connect(lambda i: self._set("quality", q.itemData(i), rebuild=True))
         self._row(trk, tr("quality"), q, tr("quality_help"))
-        self._row(trk, tr("hold"), self._slider(0.3, 4.0, s["hold_seconds"], "hold_seconds"), tr("hold_help"))
+        self._row(trk, tr("hold"), self._slider(0.3, 6.0, s["hold_seconds"], "hold_seconds"), tr("hold_help"))
+        self._row(trk, tr("hold_forever"), self._check("hold_forever", rebuild=True), tr("hold_forever_help"))
         self._row(trk, tr("smoothing"), self._slider(0.0, 1.0, s["smoothing"], "smoothing"), tr("smoothing_help"))
         self._row(trk, tr("debug"), self._check("debug"), tr("debug_help"))
 
         # output
         out = self._section(lay, "live", tr("output"))
         self._row(out, tr("vcam"), self._check("vcam"), tr("vcam_help"))
+        be = QComboBox()
+        be.addItem("Veil Camera", "veil")
+        be.addItem("OBS Virtual Camera", "obs")
+        be.setCurrentIndex(max(0, be.findData(s.get("vcam_backend", "veil"))))
+        be.currentIndexChanged.connect(lambda i: (self._set("vcam_backend", be.itemData(i)), win.engine.request_vcam_reset()))
+        self._row(out, tr("vcam_device"), be, tr("vcam_device_help"))
+        inst = QPushButton(tr("vcam_install"))
+        inst.clicked.connect(win.install_veil_camera)
+        logs = QPushButton(tr("open_logs"))
+        logs.clicked.connect(win.open_logs)
+        rr2 = QHBoxLayout()
+        rr2.addStretch()
+        rr2.addWidget(logs)
+        rr2.addWidget(inst)
+        out.addLayout(rr2)
         self._row(out, tr("mirror_preview"), self._check("mirror_preview"))
         self._row(out, tr("mirror_output"), self._check("mirror_output"), tr("mirror_output_help"))
 
@@ -615,18 +651,29 @@ class SettingsPage(QWidget):
         r.addWidget(widget)
         v.addLayout(r)
 
-    def _check(self, key):
+    def _check(self, key, rebuild=False):
         cb = QCheckBox()
         cb.setChecked(bool(self.win.settings.get(key)))
-        cb.toggled.connect(lambda v: self._set(key, v))
+        cb.toggled.connect(lambda v: self._set(key, v, rebuild=rebuild))
         return cb
 
-    def _slider(self, lo, hi, val, key):
+    def _slider(self, lo, hi, val, key, live=False):
         s = QSlider(Qt.Horizontal)
         s.setRange(0, 1000)
         s.setValue(int((float(val) - lo) / (hi - lo) * 1000))
-        s.sliderReleased.connect(lambda: self._set(key, round(lo + (hi - lo) * s.value() / 1000, 3), rebuild=True))
+        if live:
+            s.valueChanged.connect(lambda x: self.win.settings.__setitem__(key, round(lo + (hi - lo) * x / 1000, 3)))
+            s.sliderReleased.connect(self.win.settings.save)
+        else:
+            s.sliderReleased.connect(lambda: self._set(key, round(lo + (hi - lo) * s.value() / 1000, 3), rebuild=True))
         return s
+
+    def _reset_picture(self):
+        for k in ("brightness", "contrast", "saturation", "sharpen", "low_light", "zoom", "auto_frame"):
+            self.win.settings[k] = core.DEFAULTS[k]
+        self.win.settings.save()
+        self.win.build_ui()
+        self.win.go(2)
 
     def _set(self, key, value, reopen=False, rebuild=False):
         self.win.settings[key] = value
@@ -712,7 +759,7 @@ class MainWindow(QMainWindow):
         self.vcam_toggle.toggled.connect(self._vcam_toggled)
         r.addWidget(self.vcam_toggle)
         vl.addLayout(r)
-        self.vcam_note = label("OBS Virtual Camera", "muted")
+        self.vcam_note = label("Veil Camera" if self.settings.get("vcam_backend", "veil") == "veil" else "OBS Virtual Camera", "muted")
         vl.addWidget(self.vcam_note)
         sv.addWidget(vc)
         h.addWidget(side)
@@ -774,9 +821,18 @@ class MainWindow(QMainWindow):
         if key == "vcam_on":
             text = f"{tr('vcam')}: {extra}"
             self.vcam_note.setText(extra)
-        if key in ("vcam_fail",):
+        if key == "vcam_register":
+            if QMessageBox.question(self, tr("vcam"), tr("vcam_register_q")) == QMessageBox.Yes:
+                self.install_veil_camera()
+            else:
+                self.settings["vcam"] = False
+                self.sync_vcam_toggle()
+        if key == "vcam_fail":
+            backend, _, err = extra.partition(":")
+            self.settings["vcam"] = False
             self.sync_vcam_toggle()
-            QMessageBox.warning(self, tr("vcam"), tr("vcam_fail") + "\n\n" + extra)
+            hint = tr("vcam_fail_obs") if backend == "obs" else tr("vcam_fail_veil")
+            QMessageBox.warning(self, tr("vcam"), hint + "\n\n" + err)
         self.live.status_line.setText(text if kind != "ok" or key != "camera_ok" else "")
         if key in ("models_fail", "tracker_fail"):
             self.live.progress.hide()
@@ -796,6 +852,36 @@ class MainWindow(QMainWindow):
     def _vcam_toggled(self, v):
         self.settings["vcam"] = v
         self.settings.save()
+        if v:
+            self.engine.request_vcam_reset()
+
+    def install_veil_camera(self):
+        from . import vcam
+        if not vcam.veil_supported():
+            QMessageBox.warning(self, tr("vcam"), tr("vcam_fail_veil"))
+            return
+        self.show_toast(tr("vcam_installing"))
+        QApplication.processEvents()
+        ok = False
+        try:
+            ok = vcam.register()
+        except Exception:
+            core.log("register", traceback.format_exc())
+        if ok:
+            self.settings["vcam"] = True
+            self.settings["vcam_backend"] = "veil"
+            self.settings.save()
+            self.sync_vcam_toggle()
+            self.engine.request_vcam_reset()
+            QMessageBox.information(self, tr("vcam"), tr("vcam_installed"))
+        else:
+            QMessageBox.warning(self, tr("vcam"), tr("vcam_install_failed"))
+
+    def open_logs(self):
+        try:
+            os.startfile(core.data_dir())  # Windows
+        except Exception:
+            QMessageBox.information(self, "Logs", core.LOG_FILE)
 
     def sync_vcam_toggle(self):
         self.vcam_toggle.blockSignals(True)
