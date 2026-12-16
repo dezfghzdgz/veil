@@ -1070,7 +1070,45 @@ class Renderer:
 # ----------------------------------------------------------------------------
 # Debug overlay + dummy head (thumbnails / demo without a camera)
 # ----------------------------------------------------------------------------
+POSE_LINES = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24), (23, 24),
+              (23, 25), (25, 27), (27, 29), (29, 31), (27, 31), (24, 26), (26, 28), (28, 30), (30, 32), (28, 32),
+              (15, 17), (15, 19), (15, 21), (17, 19), (16, 18), (16, 20), (16, 22), (18, 20),
+              (0, 1), (1, 2), (2, 3), (3, 7), (0, 4), (4, 5), (5, 6), (6, 8), (9, 10)]
+HAND_LINES = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10), (10, 11), (11, 12),
+              (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (0, 17), (17, 18), (18, 19), (19, 20)]
+
+
 def draw_debug(img, st: HeadState):
+    """Everything the tracker sees: face mesh, whole-body skeleton, both hands.
+    Full dots = seen, rings = guessed (hidden or outside the picture)."""
+    h, w = img.shape[:2]
+    th = max(1, int(round(w / 640)))
+    # face mesh
+    if st.face_all is not None:
+        for x, y in st.face_all[::2]:
+            cv2.circle(img, (int(x), int(y)), th, (120, 235, 150), -1)
+    # body skeleton
+    if st.pose_all is not None:
+        P = st.pose_all
+        for a, b in POSE_LINES:
+            v = min(P[a, 2], P[b, 2])
+            col = (255, 200, 70) if v > 0.6 else (90, 150, 255)
+            cv2.line(img, (int(P[a, 0]), int(P[a, 1])), (int(P[b, 0]), int(P[b, 1])), col, 2 * th if v > 0.6 else th, cv2.LINE_AA)
+        for i, (x, y, v) in enumerate(P):
+            inside = 0 <= x < w and 0 <= y < h
+            if v > 0.6 and inside:
+                cv2.circle(img, (int(x), int(y)), 4 * th, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(img, (int(x), int(y)), 4 * th, (255, 160, 40), th, cv2.LINE_AA)
+            else:
+                cv2.circle(img, (int(np.clip(x, 0, w - 1)), int(np.clip(y, 0, h - 1))), 5 * th, (80, 140, 255), th, cv2.LINE_AA)
+    # hands + fingers
+    for side, hd in (st.hands or {}).items():
+        H = hd["img"]
+        col = (255, 120, 220) if side == "l" else (120, 220, 255)
+        for a, b in HAND_LINES:
+            cv2.line(img, (int(H[a, 0]), int(H[a, 1])), (int(H[b, 0]), int(H[b, 1])), col, th + 1, cv2.LINE_AA)
+        for x, y in H:
+            cv2.circle(img, (int(x), int(y)), 3 * th, (255, 255, 255), -1, cv2.LINE_AA)
     if not st.ok:
         return
     col = {"face": (90, 230, 120), "body": (60, 190, 255), "flow": (255, 180, 60), "hold": (160, 160, 160)}.get(st.source, (200, 200, 200))
@@ -1079,10 +1117,7 @@ def draw_debug(img, st: HeadState):
     cv2.line(img, tuple(o[0]), tuple(o[1]), (60, 60, 255), 2, cv2.LINE_AA)
     cv2.line(img, tuple(o[0]), tuple(o[2]), (60, 255, 60), 2, cv2.LINE_AA)
     cv2.line(img, tuple(o[0]), tuple(o[3]), (255, 120, 60), 2, cv2.LINE_AA)
-    if st.keypoints:
-        for k, v in st.keypoints.items():
-            cv2.circle(img, (int(v[0]), int(v[1])), 4, col, -1, cv2.LINE_AA)
-    ring = st.project([surface_point(th, -3) for th in np.radians(np.arange(-180, 181, 10))])
+    ring = st.project([surface_point(a, -3) for a in np.radians(np.arange(-180, 181, 10))])
     cv2.polylines(img, [np.round(ring).astype(np.int32)], False, col, 1, cv2.LINE_AA)
 
 

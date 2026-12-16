@@ -79,6 +79,10 @@ def scale_state(st, k):
         st.keypoints = {a: np.asarray(b) * k for a, b in st.keypoints.items()}
     if st.hands:
         st.hands = {a: {"img": v["img"] * k, "world": v["world"]} for a, v in st.hands.items()}
+    if st.pose_all is not None:
+        st.pose_all = st.pose_all * np.array([k, k, 1.0])
+    if st.face_all is not None:
+        st.face_all = st.face_all * k
     return st
 
 
@@ -426,8 +430,10 @@ class Engine(QThread):
                     tw = int(s.get("track_width", 640))
                     k = min(1.0, tw / w)
                     small = cv2.resize(frame, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA) if k < 0.99 else frame
-                    tracker.pose_every = 1 if has_avatar(layers) else int(s.get("pose_every", 2))
-                    tracker.want_hands = has_avatar(layers) and bool(s.get("track_hands", True))
+                    full = has_avatar(layers) or bool(s.get("debug"))
+                    tracker.pose_every = 1 if full else int(s.get("pose_every", 2))
+                    tracker.want_body = full
+                    tracker.want_hands = full and bool(s.get("track_hands", True))
                     t1 = time.perf_counter()
                     st = scale_state(copy.copy(tracker.update(small)), 1.0 / k)
                     self.t_track = (time.perf_counter() - t1) * 1000

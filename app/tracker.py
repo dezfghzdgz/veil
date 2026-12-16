@@ -65,11 +65,13 @@ POSE_IDX = {
     "mouth_r": 10,
 }
 BODY_IDX = {"shoulder_l": 11, "shoulder_r": 12, "elbow_l": 13, "elbow_r": 14, "wrist_l": 15, "wrist_r": 16,
-            "hip_l": 23, "hip_r": 24, "knee_l": 25, "knee_r": 26, "ankle_l": 27, "ankle_r": 28}
+            "hip_l": 23, "hip_r": 24, "knee_l": 25, "knee_r": 26, "ankle_l": 27, "ankle_r": 28,
+            "heel_l": 29, "heel_r": 30, "toe_l": 31, "toe_r": 32}
 MIRROR = {"eye_l": "eye_r", "eye_r": "eye_l", "ear_l": "ear_r", "ear_r": "ear_l",
           "mouth_l": "mouth_r", "mouth_r": "mouth_l", "shoulder_l": "shoulder_r", "shoulder_r": "shoulder_l",
           "hip_l": "hip_r", "hip_r": "hip_l", "elbow_l": "elbow_r", "elbow_r": "elbow_l", "wrist_l": "wrist_r", "wrist_r": "wrist_l",
-          "knee_l": "knee_r", "knee_r": "knee_l", "ankle_l": "ankle_r", "ankle_r": "ankle_l"}
+          "knee_l": "knee_r", "knee_r": "knee_l", "ankle_l": "ankle_r", "ankle_r": "ankle_l",
+          "heel_l": "heel_r", "heel_r": "heel_l", "toe_l": "toe_r", "toe_r": "toe_l"}
 RY180 = np.diag([-1.0, 1.0, -1.0])
 
 
@@ -184,6 +186,8 @@ class HeadState:
     blend: dict | None = None     # 52 face blendshapes (mouth, eyes, brows)
     body: dict | None = None      # body-model 3D points (metres, camera axes)
     hands: dict | None = None     # {"l"/"r": {"img": 21x2 px, "world": 21x3 m}}
+    pose_all: np.ndarray | None = None   # 33 x (x px, y px, visibility) - overlay only
+    face_all: np.ndarray | None = None   # face mesh points even when the head pose came from the body
     locked: bool = False          # True only when face or body actually sees the head this frame
     seg: np.ndarray | None = None # person mask 0..255 (uint8), set by the engine when needed
 
@@ -307,8 +311,12 @@ class HeadTracker:
     def _run_pose(self, img, ts_ms, w, h):
         pr = self.pose.detect_for_video(img, ts_ms)
         if not pr.pose_landmarks:
+            self._pose_all = None
             return None, None
         lm = pr.pose_landmarks[0]
+        # all 33 points for the "show tracking points" overlay
+        self._pose_all = np.array([(p.x * w, p.y * h, min(getattr(p, "visibility", 1.0) or 0.0,
+                                                          getattr(p, "presence", 1.0) or 1.0)) for p in lm])
         pose_kp = {}
         for k, i in list(POSE_IDX.items()) + list(BODY_IDX.items()):
             p = lm[i]
@@ -691,6 +699,17 @@ class HeadTracker:
             st.face_pts = st.face_pts3 = None
         st.blend = getattr(self, "_last_blend", None) if source == "face" else None
         st.body = pose_world
+        if pose_world and getattr(self, "want_body", False) and size is not None:
+            # avatars: rebuild the whole body from 2D + learned bone lengths
+            if not hasattr(self, "body_solver"):
+                from .body import BodySolver
+                self.body_solver = BodySolver()
+            try:
+                st.body = self.body_solver.update(pose_kp or {}, pose_world, t, size)
+            except Exception:
+                st.body = pose_world
+        st.pose_all = getattr(self, "_pose_all", None) if pose_kp else None
+        st.face_all = None if face_pts is None else np.asarray(face_pts)[:, :2]
         hands = getattr(self, "_last_hands", None)
         if hands is not None:
             now = t

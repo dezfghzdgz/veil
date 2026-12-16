@@ -459,6 +459,26 @@ class AvatarRenderer:
                 tg = S @ (W[b] - W[a])
                 self._set(bone, shortest_arc(cur, tg) @ Rh, min(0.85, smooth + 0.2))
 
+    def _relax_hand(self, side):
+        """Hand not seen: let it follow the forearm, fingers softly curled."""
+        hb = self.vrm.bones
+        lo = f"{side}LowerArm"
+        if f"{side}Hand" not in hb:
+            return
+        q_arm = self.q.get(lo, np.array([0, 0, 0, 1.0]))
+        self.q[f"{side}Hand"] = slerp(self.q.get(f"{side}Hand", q_arm), q_arm, 0.25)
+        qh = self.q[f"{side}Hand"]
+        sgn = 1.0 if side == "left" else -1.0
+        for finger in self.FINGERS:
+            for i, b in enumerate(self._finger_bones(side, finger)):
+                if b not in hb:
+                    continue
+                curl = 0.0 if finger == "Thumb" else 0.25 * (i + 1)
+                # curl around the hand's forward axis (fingers bend toward the palm)
+                Rc = cv2.Rodrigues(np.array([[0.0], [0.0], [-sgn * curl]]))[0]
+                tgt = mat_to_quat(quat_to_mat(qh) @ Rc)
+                self.q[b] = slerp(self.q.get(b, qh), tgt, 0.25)
+
     def drive(self, head_R_cam=None, blend=None, body=None, t=0.0, smooth=0.55, hands=None, face3=None):
         """head_R_cam: head rotation in camera coords (x right, y down, z away).
         body: dict of body-model world points (metres, camera axes) or None."""
@@ -481,13 +501,29 @@ class AvatarRenderer:
                 d = (F @ (G[hb[b]][:3, 3] - G[hb[a]][:3, 3]))
                 return d / (np.linalg.norm(d) + 1e-9)
             return None
-        chest_R = np.eye(3)
-        if body and all(k in body for k in ("shoulder_l", "shoulder_r")):
+        def frame(side_v, up_v):
+            u = up_v / (np.linalg.norm(up_v) + 1e-9)
+            sd = side_v - u * (side_v @ u)
+            sd = sd / (np.linalg.norm(sd) + 1e-9)
+            return np.column_stack([sd, u, np.cross(sd, u)])
+        I4 = np.array([0, 0, 0, 1.0])
+        chest_R = hips_R = np.eye(3)
+        if body and all(k in body for k in ("shoulder_l", "shoulder_r", "hip_l", "hip_r")):
+            sh_c = (body["shoulder_l"] + body["shoulder_r"]) / 2
+            hp_c = (body["hip_l"] + body["hip_r"]) / 2
+            up_v = S @ (sh_c - hp_c)
+            # whole-body turn + lean comes from the hips, the rest of the twist from the chest
+            hips_R = frame(S @ (body["hip_l"] - body["hip_r"]), up_v)
+            chest_R = frame(S @ (body["shoulder_l"] - body["shoulder_r"]), up_v)
+            hips_R = quat_to_mat(slerp(I4, mat_to_quat(hips_R), 0.85))
+            chest_R = quat_to_mat(slerp(I4, mat_to_quat(chest_R), 0.9))
+        elif body and all(k in body for k in ("shoulder_l", "shoulder_r")):
             sv = S @ (body["shoulder_l"] - body["shoulder_r"])
             sv[1] *= 0.6
             chest_R = shortest_arc(np.array([1.0, 0, 0]), sv)
         chest_R = chest_R @ cv2.Rodrigues(np.array([[breathe], [0.0], [0.0]]))[0]
-        self._set("spine", quat_to_mat(slerp(np.array([0, 0, 0, 1.0]), mat_to_quat(chest_R), 0.4)), smooth)
+        self._set("hips", hips_R, smooth)
+        self._set("spine", quat_to_mat(slerp(mat_to_quat(hips_R), mat_to_quat(chest_R), 0.5)), smooth)
         self._set("chest", chest_R, smooth)
         for side, s in (("left", "l"), ("right", "r")):
             up = f"{side}UpperArm"
@@ -509,25 +545,33 @@ class AvatarRenderer:
             self._set(up, Rup, smooth)
             if d_lo is not None:
                 self._set(lo, shortest_arc(d_lo, tgt_lo), smooth)
-        # hips + legs (full body, when the body model sees them)
+        # legs + feet (the body solver also gives a sensible guess for hidden legs)
         if body and all(k in body for k in ("hip_l", "hip_r")):
-            hv = S @ (body["hip_l"] - body["hip_r"])
-            hv[1] *= 0.5
-            self._set("hips", shortest_arc(np.array([1.0, 0, 0]), hv), smooth)
             vis = body.get("_vis", {})
+            solved = "_conf" in body
             for side, s_ in (("left", "l"), ("right", "r")):
-                if all(vis.get(f"{j}_{s_}", 0) > 0.6 for j in ("hip", "knee", "ankle")):
-                    du = rest_dir(f"{side}UpperLeg", f"{side}LowerLeg")
-                    dl = rest_dir(f"{side}LowerLeg", f"{side}Foot")
-                    if du is not None:
-                        self._set(f"{side}UpperLeg", shortest_arc(du, S @ (body[f"knee_{s_}"] - body[f"hip_{s_}"])), smooth)
-                    if dl is not None:
-                        self._set(f"{side}LowerLeg", shortest_arc(dl, S @ (body[f"ankle_{s_}"] - body[f"knee_{s_}"])), smooth)
+                if not (solved or all(vis.get(f"{j}_{s_}", 0) > 0.6 for j in ("hip", "knee", "ankle"))):
+                    continue
+                if not all(f"{j}_{s_}" in body for j in ("hip", "knee", "ankle")):
+                    continue
+                du = rest_dir(f"{side}UpperLeg", f"{side}LowerLeg")
+                dl = rest_dir(f"{side}LowerLeg", f"{side}Foot")
+                if du is not None:
+                    self._set(f"{side}UpperLeg", shortest_arc(du, S @ (body[f"knee_{s_}"] - body[f"hip_{s_}"])), smooth)
+                if dl is not None:
+                    Rl = shortest_arc(dl, S @ (body[f"ankle_{s_}"] - body[f"knee_{s_}"]))
+                    self._set(f"{side}LowerLeg", Rl, smooth)
+                    df = rest_dir(f"{side}Foot", f"{side}Toes")
+                    if df is not None and f"toe_{s_}" in body:
+                        tf = S @ (body[f"toe_{s_}"] - body[f"ankle_{s_}"])
+                        cur = Rl @ df
+                        self._set(f"{side}Foot", shortest_arc(cur, tf) @ Rl, smooth)
         # hands + fingers
-        if hands:
-            for side, s_ in (("left", "l"), ("right", "r")):
-                if s_ in hands:
-                    self._drive_hand(side, s_, hands[s_], S, smooth)
+        for side, s_ in (("left", "l"), ("right", "r")):
+            if hands and s_ in hands:
+                self._drive_hand(side, s_, hands[s_], S, smooth)
+            else:
+                self._relax_hand(side)
         # expressions
         if blend or face3 is not None:
             if not hasattr(self, "calib"):
