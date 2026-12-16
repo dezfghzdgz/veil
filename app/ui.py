@@ -13,8 +13,12 @@ from PySide6.QtWidgets import (
     QStackedWidget, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import core
+from PySide6.QtWidgets import QSystemTrayIcon
+
+from . import core, license
 from .engine import Engine, list_cameras
+from .hotkeys import Hotkeys
+from .voice import VoiceEngine
 from .filters import TYPE_PARAMS, Layer, Library, Renderer, make_thumbnail
 from .i18n import set_lang, tr
 from .icons import icon
@@ -55,6 +59,7 @@ QCheckBox::indicator {{ width: 34px; height: 18px; border-radius: 9px; backgroun
 QCheckBox::indicator:checked {{ background: {accent}; }}
 QScrollArea {{ border: none; background: transparent; }}
 #scrollhost {{ background: transparent; }}
+#vp {{ background: transparent; }}
 QToolButton::menu-indicator {{ image: none; width: 0; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
 QScrollBar::handle:vertical {{ background: #2a2a37; border-radius: 4px; min-height: 30px; }}
@@ -248,7 +253,17 @@ class LivePage(QWidget):
         for c in (self.chip_src, self.chip_fps, self.chip_ms):
             chips.addWidget(c)
         chips.addStretch()
+        self.chip_voice = QPushButton()
+        self.chip_voice.setObjectName("tag")
+        self.chip_voice.setCheckable(True)
+        self.chip_voice.clicked.connect(win.toggle_voice)
+        chips.addWidget(self.chip_voice)
         chips.addWidget(self.chip_vcam)
+        self.hide_btn = QPushButton()
+        self.hide_btn.setIcon(icon("eye_off", "#ffffff", 16))
+        self.hide_btn.setToolTip("Ctrl+Shift+H")
+        self.hide_btn.clicked.connect(win.toggle_hidden)
+        chips.addWidget(self.hide_btn)
         left.addLayout(chips)
         self.status_line = label("", "muted")
         left.addWidget(self.status_line)
@@ -285,6 +300,19 @@ class LivePage(QWidget):
         root.addWidget(panel)
         self.selected_uid = None
         self.refresh_layers()
+        self.update_hide_btn()
+        self.update_voice_chip()
+
+    def update_hide_btn(self):
+        hidden = self.win.engine.hidden
+        self.hide_btn.setText(" " + (tr("show_me") if hidden else tr("hide_me")))
+        self.hide_btn.setStyleSheet("background:#dc2626; border:none; color:white;" if hidden else "")
+
+    def update_voice_chip(self):
+        on = self.win.voice.running()
+        v = self.win.settings.get("voice", "natural")
+        self.chip_voice.setChecked(on)
+        self.chip_voice.setText(("● " if on else "○ ") + tr("nav_voice") + (f" · {tr('voice_' + v)}" if on else ""))
 
     def refresh_layers(self):
         while self.layer_box.count():
@@ -385,7 +413,10 @@ class FilterCard(QFrame):
         col = QVBoxLayout()
         col.setSpacing(0)
         col.addWidget(label(fdef.name, "h2"))
-        col.addWidget(label(tr("builtin") if fdef.builtin else (fdef.author or tr("tag_mine")), "muted"))
+        sub = tr("builtin") if fdef.builtin else (fdef.author or tr("tag_mine"))
+        if not license.filter_allowed(fdef, win.pro):
+            sub = "PRO · " + sub
+        col.addWidget(label(sub, "muted"))
         row.addLayout(col, 1)
         row.addWidget(tool("play", tr("try"), lambda: win.try_filter(fdef), 16))
         add = QToolButton()
@@ -455,7 +486,7 @@ class LibraryPage(QWidget):
         self.scroll.setWidgetResizable(True)
         self.grid_host = QWidget()
         self.grid_host.setObjectName("scrollhost")
-        self.scroll.viewport().setStyleSheet("background: transparent;")
+        self.scroll.viewport().setObjectName("vp")
         self.grid = QGridLayout(self.grid_host)
         self.grid.setSpacing(14)
         self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -518,7 +549,7 @@ class SettingsPage(QWidget):
         scroll.setWidgetResizable(True)
         host = QWidget()
         host.setObjectName("scrollhost")
-        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.viewport().setObjectName("vp")
         lay = QVBoxLayout(host)
         lay.setSpacing(14)
         lay.setContentsMargins(0, 8, 0, 0)
@@ -536,15 +567,15 @@ class SettingsPage(QWidget):
         self._row(cam, tr("camera"), self.cam_combo, tr("camera_help"))
         res = QComboBox()
         for r in ("640x480", "1280x720", "1920x1080"):
-            res.addItem(r, r)
+            res.addItem(r + ("" if win.pro or r != "1920x1080" else "  · PRO"), r)
         res.setCurrentIndex(max(0, res.findData(s["resolution"])))
-        res.currentIndexChanged.connect(lambda i: self._set("resolution", res.itemData(i), reopen=True))
+        res.currentIndexChanged.connect(lambda i: self._pro_combo(res, "resolution", "1920x1080", reopen=True))
         self._row(cam, tr("resolution"), res)
         fps = QComboBox()
         for f in (30, 60):
-            fps.addItem(str(f), f)
+            fps.addItem(str(f) + ("" if win.pro or f == 30 else "  · PRO"), f)
         fps.setCurrentIndex(max(0, fps.findData(s["fps"])))
-        fps.currentIndexChanged.connect(lambda i: self._set("fps", fps.itemData(i), reopen=True))
+        fps.currentIndexChanged.connect(lambda i: self._pro_combo(fps, "fps", 60, reopen=True))
         self._row(cam, tr("fps"), fps)
 
         # image
@@ -555,7 +586,11 @@ class SettingsPage(QWidget):
         self._row(im, tr("sharpen"), self._slider(0.0, 1.0, s["sharpen"], "sharpen", live=True))
         self._row(im, tr("low_light"), self._check("low_light"), tr("low_light_help"))
         self._row(im, tr("zoom"), self._slider(1.0, 2.5, s["zoom"], "zoom", live=True))
-        self._row(im, tr("auto_frame"), self._check("auto_frame"), tr("auto_frame_help"))
+        af = self._check("auto_frame")
+        if not win.pro:
+            af.toggled.disconnect()
+            af.toggled.connect(lambda v: (af.setChecked(False), win.show_pro()) if v else None)
+        self._row(im, tr("auto_frame") + ("" if win.pro else "  · PRO"), af, tr("auto_frame_help"))
         reset = QPushButton(tr("reset_picture"))
         reset.clicked.connect(self._reset_picture)
         rr = QHBoxLayout()
@@ -620,6 +655,7 @@ class SettingsPage(QWidget):
         rr2.addWidget(inst)
         out.addLayout(rr2)
         self._row(out, tr("mirror_preview"), self._check("mirror_preview"))
+        self._row(out, tr("close_to_tray"), self._check("close_to_tray"), tr("close_to_tray_help"))
         self._row(out, tr("mirror_output"), self._check("mirror_output"), tr("mirror_output_help"))
 
         # look
@@ -693,12 +729,22 @@ class SettingsPage(QWidget):
             s.sliderReleased.connect(lambda: self._set(key, round(lo + (hi - lo) * s.value() / 1000, 3), rebuild=True))
         return s
 
+    def _pro_combo(self, cb, key, pro_value, reopen=False):
+        val = cb.currentData()
+        if val == pro_value and not self.win.pro:
+            cb.blockSignals(True)
+            cb.setCurrentIndex(max(0, cb.findData(self.win.settings.get(key))))
+            cb.blockSignals(False)
+            self.win.show_pro()
+            return
+        self._set(key, val, reopen=reopen)
+
     def _reset_picture(self):
         for k in ("brightness", "contrast", "saturation", "sharpen", "low_light", "zoom", "auto_frame"):
             self.win.settings[k] = core.DEFAULTS[k]
         self.win.settings.save()
         self.win.build_ui()
-        self.win.go(2)
+        self.win.go(3)
 
     def _set(self, key, value, reopen=False, rebuild=False):
         self.win.settings[key] = value
@@ -724,7 +770,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(core.APP_NAME)
         self.resize(1320, 820)
         self.setMinimumSize(1080, 640)
+        self.pro = license.is_pro(self.settings)
         self.engine = Engine(self.settings, self.current_layers)
+        self.engine.pro = self.pro
+        self.voice = VoiceEngine(self.settings)
         self.build_ui()
         self.engine.frame_ready.connect(lambda img: self.live.preview.set_image(img))
         self.engine.stats.connect(lambda s: self.live.on_stats(s))
@@ -733,6 +782,21 @@ class MainWindow(QMainWindow):
         self._persist_timer = QTimer(self, singleShot=True, interval=600)
         self._persist_timer.timeout.connect(self.persist_layers)
         self.engine.start()
+        # system-wide shortcuts
+        self.hotkeys = Hotkeys()
+        self.hotkeys.triggered.connect(self.on_hotkey)
+        self.hotkeys.start()
+        self._setup_tray()
+        self._quitting = False
+        if self.settings.get("voice_on"):
+            QTimer.singleShot(1500, lambda: self.start_voice(quiet=True))
+        if self.settings.get("license", {}).get("key"):
+            from .ui_voice import Worker
+            self._lic_worker = Worker(lambda: license.revalidate(self.settings))
+            self._lic_worker.done.connect(lambda *_: self.on_license_changed(rebuild=False))
+            self._lic_worker.start()
+        if not self.settings.get("onboarded"):
+            QTimer.singleShot(400, self.first_run)
 
     # ------------------------------------------------------------ layout
     def build_ui(self):
@@ -759,7 +823,8 @@ class MainWindow(QMainWindow):
         sv.addLayout(logo)
         sv.addSpacing(18)
         self.nav = []
-        for i, (ic, key) in enumerate((("live", "nav_live"), ("library", "nav_library"), ("settings", "nav_settings"))):
+        for i, (ic, key) in enumerate((("live", "nav_live"), ("library", "nav_library"), ("mic", "nav_voice"),
+                                       ("settings", "nav_settings"), ("star", "nav_pro"))):
             b = QPushButton("  " + tr(key))
             b.setObjectName("navbtn")
             b.setIcon(icon(ic, size=18))
@@ -789,11 +854,15 @@ class MainWindow(QMainWindow):
         sv.addWidget(vc)
         h.addWidget(side)
 
+        from .ui_pro import ProPage
+        from .ui_voice import VoicePage
         self.stack = QStackedWidget()
         self.live = LivePage(self)
         self.lib_page = LibraryPage(self)
+        self.voice_page = VoicePage(self)
         self.settings_page = SettingsPage(self)
-        for p in (self.live, self.lib_page, self.settings_page):
+        self.pro_page = ProPage(self)
+        for p in (self.live, self.lib_page, self.voice_page, self.settings_page, self.pro_page):
             self.stack.addWidget(p)
         h.addWidget(self.stack, 1)
         self.setCentralWidget(root)
@@ -825,13 +894,13 @@ class MainWindow(QMainWindow):
         self.settings.save()
         set_lang(lang)
         self.build_ui()
-        self.go(2)
+        self.go(3)
 
     def set_accent(self, c):
         self.settings["accent"] = c
         self.settings.save()
         self.build_ui()
-        self.go(2)
+        self.go(3)
 
     # ------------------------------------------------------------ engine glue
     def current_layers(self):
@@ -974,6 +1043,9 @@ class MainWindow(QMainWindow):
         self._persist_timer.start()
 
     def add_layer(self, fdef):
+        if not license.filter_allowed(fdef, self.pro):
+            self.show_pro()
+            return
         L = Layer(fdef, fdef.full_params())
         self.layers = self.layers + [L]
         self.live.selected_uid = L.uid
@@ -1002,6 +1074,10 @@ class MainWindow(QMainWindow):
         self.go(0)
 
     def keep_trying(self):
+        if self.trying and not license.filter_allowed(self.trying.fdef, self.pro):
+            self.stop_trying()
+            self.show_pro()
+            return
         if self.trying:
             L = self.trying
             self.trying = None
@@ -1026,6 +1102,9 @@ class MainWindow(QMainWindow):
         self._after_library_change(f"{tr('saved')}: {nf.name}")
 
     def add_from_image(self):
+        if not self.pro:
+            self.show_pro()
+            return
         fn, _ = QFileDialog.getOpenFileName(self, tr("from_image"), "", "Images (*.png *.webp *.jpg *.jpeg)")
         if fn:
             f = self.library.add_from_image(fn)
@@ -1033,6 +1112,9 @@ class MainWindow(QMainWindow):
             self.try_filter(f)
 
     def import_package(self):
+        if not self.pro:
+            self.show_pro()
+            return
         fn, _ = QFileDialog.getOpenFileName(self, tr("import_pkg"), "", "Veil filter (*.veil *.zip)")
         if fn:
             try:
@@ -1055,7 +1137,133 @@ class MainWindow(QMainWindow):
             self.live.refresh_layers()
             self.lib_page.rebuild()
 
+    # ------------------------------------------------------------ pro / voice / hide / tray
+    def first_run(self):
+        from .ui_pro import FirstRun
+        FirstRun(self).exec()
+        set_lang(self.settings.get("language", "en"))
+        self.build_ui()
+
+    def show_pro(self):
+        self.go(4)
+        self.show_toast(tr("pro_needed"))
+
+    def on_license_changed(self, rebuild=True):
+        self.pro = license.is_pro(self.settings)
+        self.engine.pro = self.pro
+        if not self.pro:
+            # drop Pro-only things quietly
+            self.layers = [L for L in self.layers if license.filter_allowed(L.fdef, False)]
+            if not license.voice_allowed(self.settings.get("voice", "natural"), False):
+                self.settings["voice"] = "natural"
+            if self.settings.get("voice_engine") == "ai":
+                self.settings["voice_engine"] = "classic"
+            for k, v in (("auto_frame", False), ("resolution", "1280x720"), ("fps", 30)):
+                if k == "resolution" and self.settings.get(k) == "1920x1080" or k == "fps" and self.settings.get(k) == 60 or k == "auto_frame" and self.settings.get(k):
+                    self.settings[k] = v
+                    self.engine.request_reopen()
+            self.settings.save()
+            self.persist_layers()
+        if rebuild:
+            page = getattr(self, "_page", 0)
+            self.build_ui()
+            self.go(page)
+
+    def start_voice(self, quiet=False):
+        try:
+            self.voice.start()
+            self.settings["voice_on"] = True
+        except Exception as e:
+            self.settings["voice_on"] = False
+            core.log("voice start", traceback.format_exc())
+            if not quiet:
+                if str(e) == "no_cable":
+                    QMessageBox.information(self, tr("nav_voice"), tr("v_cable_missing_long"))
+                else:
+                    QMessageBox.warning(self, tr("nav_voice"), tr("v_start_fail") + "\n\n" + str(e))
+        self.settings.save()
+        if getattr(self.voice, "error", None):
+            self.show_toast(tr("v_ai_fallback"))
+            self.voice.error = None
+        self._refresh_voice_ui()
+
+    def toggle_voice(self):
+        if self.voice.running():
+            self.voice.stop()
+            self.settings["voice_on"] = False
+            self.settings.save()
+        else:
+            self.start_voice()
+        self._refresh_voice_ui()
+
+    def _refresh_voice_ui(self):
+        try:
+            self.voice_page.refresh()
+            self.live.update_voice_chip()
+        except Exception:
+            pass
+
+    def toggle_hidden(self):
+        self.engine.hidden = not self.engine.hidden
+        self.live.update_hide_btn()
+        if self.tray:
+            self.tray_hide_action.setText(tr("show_me") if self.engine.hidden else tr("hide_me"))
+        self.show_toast(tr("hidden_on") if self.engine.hidden else tr("hidden_off"))
+
+    def on_hotkey(self, name):
+        if name == "hide":
+            self.toggle_hidden()
+        elif name == "voice":
+            self.toggle_voice()
+        elif name == "next" and self.layers:
+            on = [i for i, L in enumerate(self.layers) if L.enabled]
+            nxt = (on[0] + 1) % len(self.layers) if len(on) == 1 else 0
+            for i, L in enumerate(self.layers):
+                L.enabled = i == nxt
+            self.persist_layers()
+            self.live.refresh_layers()
+            self.show_toast(self.layers[nxt].fdef.name)
+
+    def _setup_tray(self):
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray = QSystemTrayIcon(icon("shield", "#c4b5fd", 32), self)
+        self.tray.setToolTip("Veil")
+        m = QMenu()
+        m.addAction(tr("tray_open"), self._show_window)
+        self.tray_hide_action = m.addAction(tr("hide_me"), self.toggle_hidden)
+        m.addAction(tr("v_toggle"), self.toggle_voice)
+        m.addSeparator()
+        m.addAction(tr("quit"), self.quit_app)
+        self.tray.setContextMenu(m)
+        self.tray.activated.connect(lambda r: self._show_window() if r == QSystemTrayIcon.Trigger else None)
+        self.tray.show()
+
+    def _show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self):
+        self._quitting = True
+        self.close()
+
     def closeEvent(self, e):
+        busy = self.settings.get("vcam") or self.voice.running()
+        if self.tray and busy and not self._quitting and self.settings.get("close_to_tray", True):
+            e.ignore()
+            self.hide()
+            if not self.settings.get("tray_hint_shown"):
+                self.tray.showMessage("Veil", tr("tray_hint"), QSystemTrayIcon.Information, 4000)
+                self.settings["tray_hint_shown"] = True
+                self.settings.save()
+            return
         self.persist_layers()
+        self.voice.stop()
+        self.hotkeys.stop()
         self.engine.stop()
+        if self.tray:
+            self.tray.hide()
         super().closeEvent(e)
+        QApplication.instance().quit()

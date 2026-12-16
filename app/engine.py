@@ -188,6 +188,8 @@ class Engine(QThread):
         self.segmenter = None
         self.sweep = None
         self.buffer = collections.deque()
+        self.hidden = False        # "hide me now" - whole picture covered
+        self.pro = False           # set by the UI from the licence
 
     def request_reopen(self):
         self._reopen = True
@@ -234,12 +236,46 @@ class Engine(QThread):
             if not want:
                 self.status.emit("info", "vcam_off")
 
+    @staticmethod
+    def _hide_frame(out):
+        q = cv2.resize(out, None, fx=0.03, fy=0.03, interpolation=cv2.INTER_AREA)
+        q = cv2.GaussianBlur(q, (0, 0), 2)
+        o = cv2.resize(q, (out.shape[1], out.shape[0]), interpolation=cv2.INTER_LINEAR)
+        return (o * 0.45).astype(np.uint8)
+
+    @staticmethod
+    def _paused_text(o):
+        h, w = o.shape[:2]
+        sc = max(0.6, w / 1280 * 1.1)
+        txt = "VEIL  -  PAUSED"
+        (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_DUPLEX, sc, 2)
+        cv2.putText(o, txt, ((w - tw) // 2, (h + th) // 2), cv2.FONT_HERSHEY_DUPLEX, sc, (235, 235, 240), 2, cv2.LINE_AA)
+        return o
+
+    @staticmethod
+    def _watermark(out):
+        h, w = out.shape[:2]
+        sc = max(0.45, w / 1280 * 0.6)
+        txt = "veil"
+        (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_DUPLEX, sc, 1)
+        x, y = w - tw - int(14 * sc * 2), h - int(14 * sc * 2)
+        cv2.putText(out, txt, (x + 1, y + 1), cv2.FONT_HERSHEY_DUPLEX, sc, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.putText(out, txt, (x, y), cv2.FONT_HERSHEY_DUPLEX, sc, (245, 245, 245), 1, cv2.LINE_AA)
+        return out
+
     def _emit(self, out, st, s, w, h, target_fps):
+        if self.hidden:
+            out = self._hide_frame(out)
         # virtual camera (what Discord / Teams / OBS see)
         self._vcam_sync(w, h, target_fps)
         if self.vcam is not None:
             try:
-                self.vcam.send(cv2.flip(out, 1) if s.get("mirror_output") else out)
+                send = cv2.flip(out, 1) if s.get("mirror_output") else out
+                if self.hidden:
+                    send = self._paused_text(send.copy())
+                if not self.pro:
+                    send = self._watermark(send.copy())
+                self.vcam.send(send)
             except Exception as e:
                 core.log("vcam send", traceback.format_exc())
                 self._close_vcam()
@@ -251,6 +287,8 @@ class Engine(QThread):
             draw_debug(prev, st)
         if s.get("mirror_preview", True):
             prev = cv2.flip(prev, 1)
+        if self.hidden:
+            prev = self._paused_text(prev.copy())
         if prev.shape[1] > 960:
             sc = 960 / prev.shape[1]
             prev = cv2.resize(prev, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)

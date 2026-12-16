@@ -62,6 +62,8 @@ jobs:
           --add-data "app/builtin_filters;app/builtin_filters"
           --collect-all mediapipe
           --collect-all pyvirtualcam
+          --collect-all _sounddevice_data
+          --collect-all onnxruntime
           --hidden-import pygrabber.dshow_graph
           main.py
 

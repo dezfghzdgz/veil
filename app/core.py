@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 def resource_dir():
@@ -131,9 +131,24 @@ DEFAULTS = {
     "low_light": False,
     "zoom": 1.0,
     "auto_frame": False,
-    "language": "en",
+    "language": "cs" if (__import__("locale").getlocale()[0] or "").lower().startswith(("cs", "czech")) else "en",
     "accent": "#8b5cf6",
-    "layers": [],               # [{id, params, opacity, enabled}]
+    "layers": [],
+    "onboarded": False,
+    "close_to_tray": True,
+    "voice_on": False,
+    "voice": "natural",
+    "voice_engine": "classic",  # classic | ai
+    "voice_quality": "quality", # quality (~45 ms) | fast (~25 ms)
+    "voice_amount": 1.0,
+    "voice_semitones": 0.0,
+    "voice_gain": 1.0,
+    "voice_in": None,
+    "voice_out": None,
+    "voice_monitor": False,
+    "voice_profile": None,
+    "ai_model": None,
+    "license": {},               # [{id, params, opacity, enabled}]
 }
 
 
