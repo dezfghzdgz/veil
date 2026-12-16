@@ -79,6 +79,12 @@ TYPE_PARAMS = {
     "vhs": [
         ("strength", "p_strength", "float", 0.0, 1.0),
     ],
+    "avatar": [
+        ("background", "p_background", "choice:blur,room,color,green", 0, 0),
+        ("bg_color", "p_color", "color", 0, 0),
+        ("follow", "p_follow", "bool", 0, 1),
+        ("size", "p_size", "float", 0.5, 2.0),
+    ],
     "bg_blur": [
         ("strength", "p_strength", "float", 0.0, 1.0),
     ],
@@ -108,6 +114,7 @@ DEFAULT_PARAMS = {
     "void": {"area": "head", "eye_glow": 0.8, "color": "#ff2240"},
     "colormap": {"palette": "thermal", "area": "head"},
     "vhs": {"strength": 0.6},
+    "avatar": {"model": "model.vrm", "background": "blur", "bg_color": "#1b1530", "follow": True, "size": 1.0},
     "bg_blur": {"strength": 0.7},
     "bg_color": {"color": "#0b0d1a", "grid": True, "edge_glow": 0.6, "glow_color": "#ff2bd6"},
     "bg_image": {"dim": 0.0},
@@ -228,6 +235,18 @@ class Library:
         self.reload()
         return self.get(fdef.id)
 
+    def add_avatar(self, vrm_path, name=None):
+        from .avatar import VRM
+        VRM(vrm_path)  # validates (raises on a broken file)
+        name = name or os.path.splitext(os.path.basename(vrm_path))[0]
+        d = self._new_dir(name)
+        shutil.copy(vrm_path, os.path.join(d, "model.vrm"))
+        fdef = FilterDef(id="user-" + uuid.uuid4().hex[:8], name=name, type="avatar", path=d, author="You",
+                         tags=["mine", "avatar"], params=dict(DEFAULT_PARAMS["avatar"]))
+        self.save(fdef)
+        self.reload()
+        return self.get(fdef.id)
+
     def import_package(self, pkg_path):
         """Import a .veil / .zip package (folder with filter.json inside)."""
         d = self._new_dir(os.path.splitext(os.path.basename(pkg_path))[0])
@@ -334,8 +353,41 @@ def facing(st: HeadState, pts_head, normals_head):
     return np.sum(nc * view, axis=1)
 
 
+FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176,
+             149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109]
+
+
 def region_mask(st: HeadState, shape, area="face"):
-    """Filled mask of the face (or whole head) as seen from the camera."""
+    """Filled mask of the face (or whole head) as seen from the camera.
+    Uses the real face outline when the face mesh is visible (follows jaw,
+    cheeks, expressions), the 3D head shape otherwise."""
+    h, w = shape[:2]
+    if st.face_pts is not None:
+        oval = st.face_pts[FACE_OVAL].astype(np.float64)
+        c = st.face_pts[[1, 168]].mean(axis=0)
+        v = oval - c
+        if area == "head":
+            up = v[:, 1] < 0
+            v = v * np.where(up, 1.55, 1.12)[:, None]
+            v[:, 0] *= 1.12
+        else:
+            v = v * 1.06
+        mask = np.zeros((h, w), np.uint8)
+        pts = (c + v).astype(np.int32)
+        cv2.fillPoly(mask, [pts], 255, lineType=cv2.LINE_AA)
+        if area == "head":
+            mask = cv2.max(mask, _head_mask(st, shape))
+        return mask
+    if area == "head":
+        return _head_mask(st, shape)
+    return _shape_mask(st, shape, area)
+
+
+def _head_mask(st, shape):
+    return _shape_mask(st, shape, "head")
+
+
+def _shape_mask(st, shape, area):
     h, w = shape[:2]
     if area == "head":
         thetas = np.radians(np.arange(-180, 181, 12))
@@ -429,16 +481,25 @@ def eye_polys(st: HeadState, scale=1.35):
 # Renderer
 # ----------------------------------------------------------------------------
 BG_TYPES = ("bg_blur", "bg_color", "bg_image")
-FRAME_TYPES = ("vhs",)          # whole-picture effects, drawn even without a head
+FRAME_TYPES = ("vhs", "avatar")          # whole-picture effects, drawn even without a head
 
 
 def needs_segmentation(layers):
-    return any(L.enabled and L.fdef.type in BG_TYPES for L in layers)
+    return any(L.enabled and (L.fdef.type in BG_TYPES or
+                              (L.fdef.type == "avatar" and L.params.get("background") == "room")) for L in layers)
+
+
+def has_avatar(layers):
+    return any(L.enabled and L.fdef.type == "avatar" for L in layers)
 
 
 class Renderer:
     def __init__(self):
         self.t0 = time.monotonic()
+        self.learn = None          # set by the engine (personal face template)
+        self._mesh = None
+        self._mesh_failed = False
+        self._avatars = {}
 
     def render(self, frame, st: HeadState, layers: list[Layer]):
         out = frame.copy()
@@ -711,6 +772,64 @@ class Renderer:
         o = cv2.add(o, cv2.merge([n, n, n]))
         out[:] = o
 
+    # -------------------------------------------------------- 3D avatar
+    def _avatar_for(self, fdef):
+        path = os.path.join(fdef.path, fdef.params.get("model") or "model.vrm")
+        if path not in self._avatars:
+            from .avatar import AvatarRenderer
+            self._avatars[path] = AvatarRenderer(path)
+        return self._avatars[path]
+
+    def _r_avatar(self, out, st, p, a, t, L):
+        h, w = out.shape[:2]
+        av = self._avatar_for(L.fdef)
+        R = cv2.Rodrigues(st.rvec.reshape(3, 1))[0] if st.ok else None
+        av.drive(R, st.blend if st.ok else None, st.body, t=t)
+        img = av.render(w, h)
+        # background: you are never visible behind the avatar
+        bg_mode = p.get("background", "blur")
+        if bg_mode == "room" and st.seg is not None:
+            sm = cv2.resize(out, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
+            m = cv2.resize(st.seg, (w // 4, h // 4))
+            m = cv2.dilate((m > 60).astype(np.uint8) * 255, np.ones((9, 9), np.uint8))
+            sm = cv2.inpaint(sm, m, 5, cv2.INPAINT_TELEA)
+            sm = cv2.GaussianBlur(sm, (0, 0), 2)
+            bg = cv2.resize(sm, (w, h), interpolation=cv2.INTER_LINEAR)
+        elif bg_mode == "color":
+            c = np.array(hex_to_bgr(p.get("bg_color", "#1b1530")), np.float32)
+            grad = np.linspace(1.15, 0.7, h, dtype=np.float32)[:, None, None]
+            bg = np.clip(c[None, None, :] * grad, 0, 255).astype(np.uint8).repeat(w, axis=1)
+        elif bg_mode == "green":
+            bg = np.zeros_like(out)
+            bg[:] = (0, 255, 0)
+        else:
+            q = cv2.resize(out, (max(8, w // 24), max(8, h // 24)), interpolation=cv2.INTER_AREA)
+            q = cv2.GaussianBlur(q, (0, 0), 1.5)
+            bg = (cv2.resize(q, (w, h), interpolation=cv2.INTER_LINEAR) * 0.8).astype(np.uint8)
+        # place the avatar where your head is (or centred)
+        M = np.float32([[1, 0, 0], [0, 1, 0]])
+        size = float(p.get("size", 1.0))
+        if p.get("follow", True) and st.ok:
+            hs = av.head_screen(w, h)
+            up = st.project([(0, -1.0, -2.0)])[0]
+            top = st.project([(0, -17.0, -2.0)])[0]
+            user_size = float(np.linalg.norm(top - up))
+            if hs and hs[2] > 1 and np.isfinite(up).all():
+                k = float(np.clip(user_size / hs[2] * size, 0.35, 3.0))
+                tx, ty = up[0] - k * hs[0], up[1] - k * hs[1]
+                prev = getattr(self, "_av_place", None)
+                cur = np.array([k, tx, ty])
+                cur = cur if prev is None else prev * 0.7 + cur * 0.3
+                self._av_place = cur
+                k, tx, ty = cur
+                M = np.float32([[k, 0, tx], [0, k, ty]])
+        elif size != 1.0:
+            M = np.float32([[size, 0, w / 2 * (1 - size)], [0, size, h * (1 - size)]])
+        if not np.allclose(M, [[1, 0, 0], [0, 1, 0]]):
+            img = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+        al = (img[..., 3:4].astype(np.float32) / 255.0) * a
+        out[:] = (bg.astype(np.float32) * (1 - al) + img[..., :3].astype(np.float32) * al).astype(np.uint8)
+
     # -------------------------------------------------------- background
     @staticmethod
     def _bg_mask(st, a):
@@ -774,6 +893,20 @@ class Renderer:
         img = L.fdef.load_image()
         if img is None:
             return
+        # glued to the real face mesh when we can see the face
+        if st.face_pts3 is not None and not p.get("around") and not self._mesh_failed:
+            try:
+                if self._mesh is None:
+                    from .facegl import FaceMeshOverlay
+                    self._mesh = FaceMeshOverlay()
+                from .facegl import frontal_template
+                tmpl = self.learn.template if (self.learn is not None and self.learn.template is not None) \
+                    else frontal_template(st.face_pts3, st.rvec)
+                self._mesh.render(out, st.face_pts3, tmpl, img, id(L.fdef), p, a)
+                return
+            except Exception as e:
+                print("face mesh overlay failed, falling back", e)
+                self._mesh_failed = True
         ih, iw = img.shape[:2]
         size = float(p.get("size", 1.0))
         width_cm = 17.0 * size
@@ -925,6 +1058,20 @@ def dummy_seg(img, w, h):
 
 def make_thumbnail(renderer: Renderer, fdef: FilterDef, size=(320, 240), yaw=22.0):
     w, h = size
+    if fdef.type == "avatar":
+        try:
+            from .avatar import AvatarRenderer
+            av = AvatarRenderer(os.path.join(fdef.path, fdef.params.get("model") or "model.vrm"))
+            R = cv2.Rodrigues(np.array([[0.0], [math.radians(-yaw)], [0.0]]))[0]
+            for k in range(8):
+                av.drive(R, {"mouthSmileLeft": 0.6, "mouthSmileRight": 0.6}, None, t=1.0)
+            img = av.render(w, h)
+            bg = np.zeros((h, w, 3), np.uint8)
+            bg[:] = (48, 30, 40)
+            al = img[..., 3:4] / 255.0
+            return (bg * (1 - al) + img[..., :3] * al).astype(np.uint8)
+        except Exception as e:
+            print("avatar thumbnail", e)
     st = dummy_state(w, h, yaw=yaw, dist=48.0)
     base = draw_dummy_head(w, h, st)
     if fdef.type in BG_TYPES:

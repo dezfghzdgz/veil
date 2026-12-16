@@ -24,6 +24,16 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Veil")
     try:
+        from PySide6.QtGui import QIcon
+        icon_path = os.path.join(core.resource_dir(), "assets", "icon.png")
+        if os.path.isfile(icon_path):
+            app.setWindowIcon(QIcon(icon_path))
+        if sys.platform == "win32":
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Veil.App")  # own taskbar icon
+    except Exception:
+        pass
+    try:
         from app.ui import MainWindow
         w = MainWindow()
         w.show()

@@ -64,10 +64,11 @@ POSE_IDX = {
     "mouth_l": 9,
     "mouth_r": 10,
 }
-BODY_IDX = {"shoulder_l": 11, "shoulder_r": 12, "hip_l": 23, "hip_r": 24}
+BODY_IDX = {"shoulder_l": 11, "shoulder_r": 12, "elbow_l": 13, "elbow_r": 14, "wrist_l": 15, "wrist_r": 16,
+            "hip_l": 23, "hip_r": 24}
 MIRROR = {"eye_l": "eye_r", "eye_r": "eye_l", "ear_l": "ear_r", "ear_r": "ear_l",
           "mouth_l": "mouth_r", "mouth_r": "mouth_l", "shoulder_l": "shoulder_r", "shoulder_r": "shoulder_l",
-          "hip_l": "hip_r", "hip_r": "hip_l"}
+          "hip_l": "hip_r", "hip_r": "hip_l", "elbow_l": "elbow_r", "elbow_r": "elbow_l", "wrist_l": "wrist_r", "wrist_r": "wrist_l"}
 RY180 = np.diag([-1.0, 1.0, -1.0])
 
 
@@ -178,6 +179,9 @@ class HeadState:
     alpha: float = 0.0            # 0..1 visibility (fades out when truly lost)
     face_pts: np.ndarray | None = None  # 478x2 pixel landmarks when the face mesh is valid
     keypoints: dict | None = None # model key -> (x, y) pixel used this frame (debug)
+    face_pts3: np.ndarray | None = None  # 478x3 (x px, y px, depth px)
+    blend: dict | None = None     # 52 face blendshapes (mouth, eyes, brows)
+    body: dict | None = None      # body-model 3D points (metres, camera axes)
     locked: bool = False          # True only when face or body actually sees the head this frame
     seg: np.ndarray | None = None # person mask 0..255 (uint8), set by the engine when needed
 
@@ -219,6 +223,7 @@ class HeadTracker:
         self.face = None
         self.pose = None
         self._last_ts = -1
+        self.learn = None
         if face_model:
             self._init_detectors(face_model, pose_model_full, pose_model_lite)
         self.reset()
@@ -233,6 +238,7 @@ class HeadTracker:
             base_options=BaseOptions(model_asset_path=face_model),
             running_mode=vision.RunningMode.VIDEO,
             num_faces=1,
+            output_face_blendshapes=True,
             min_face_detection_confidence=0.45,
             min_face_presence_confidence=0.45,
             min_tracking_confidence=0.45,
@@ -293,8 +299,12 @@ class HeadTracker:
         fr = self.face.detect_for_video(img, ts_ms)
         if fr.face_landmarks:
             lm = fr.face_landmarks[0]
-            face_pts = np.array([(p.x * w, p.y * h) for p in lm], dtype=np.float64)
-            face_kp = {k: face_pts[list(idx)].mean(axis=0) for k, idx in FACE_IDX.items()}
+            face_pts = np.array([(p.x * w, p.y * h, p.z * w) for p in lm], dtype=np.float64)
+            self._last_blend = ({c.category_name: float(c.score) for c in fr.face_blendshapes[0]}
+                                if getattr(fr, "face_blendshapes", None) else None)
+            face_kp = {k: face_pts[list(idx), :2].mean(axis=0) for k, idx in FACE_IDX.items()}
+        else:
+            self._last_blend = None
 
         need_pose = self.pose is not None and (
             QUALITY.get(self.quality, QUALITY["max"])[1]
@@ -468,7 +478,9 @@ class HeadTracker:
         else:
             up2 = np.array([0.0, -1.0]) * np.linalg.norm(p_l - p_r) * 1.4
             torso_cm = torso_px = 0
-        head2 = sh2 + up2 * 0.48
+        k_up, k_side = (self.learn.body_offset() if self.learn is not None else (0.48, 0.0))
+        side2 = np.array([-up2[1], up2[0]])
+        head2 = sh2 + up2 * k_up + side2 * k_side
         sw_cm = np.linalg.norm((wl - wr)[:2])
         sw_px = np.linalg.norm(p_l - p_r)
         if sw_cm > 14 and sw_px > 8:
@@ -613,7 +625,18 @@ class HeadTracker:
         st.ok = True
         st.source = source or "hold"
         st.keypoints = kp_used
-        st.face_pts = self.f_face(face_pts, t) if (face_pts is not None and source == "face") else None
+        if face_pts is not None and source == "face":
+            fp3 = np.asarray(face_pts, dtype=np.float64)
+            if fp3.shape[1] == 2:
+                fp3 = np.hstack([fp3, np.zeros((len(fp3), 1))])
+            sm = self.f_face(fp3, t)
+            st.face_pts, st.face_pts3 = sm[:, :2], sm
+        else:
+            st.face_pts = st.face_pts3 = None
+        st.blend = getattr(self, "_last_blend", None) if source == "face" else None
+        st.body = pose_world
+        if self.learn is not None:
+            self.learn.observe(st, pose_kp, pose_world, self.K)
         if st.face_pts is None:
             self.f_face.reset()
 

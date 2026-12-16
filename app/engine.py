@@ -20,7 +20,8 @@ from PySide6.QtGui import QImage
 
 from . import core, vcam
 from .shield import FaceSweep, apply_shield, build_cover_mask, privacy_active
-from .filters import Renderer, draw_debug, draw_dummy_head, dummy_seg, dummy_state, needs_segmentation
+from .filters import Renderer, draw_debug, draw_dummy_head, dummy_seg, dummy_state, has_avatar, needs_segmentation
+from .learn import Learner
 from .tracker import HeadTracker
 
 
@@ -180,6 +181,8 @@ class Engine(QThread):
         self._rebuild = True
         self._vcam_reset = False
         self.renderer = Renderer()
+        self.learner = Learner()
+        self.renderer.learn = self.learner
         self.adjust = Adjust()
         self.framing = Framing()
         self.vcam = None
@@ -303,9 +306,11 @@ class Engine(QThread):
         hold = 1e9 if s.get("hold_forever") else float(s.get("hold_seconds", 1.5))
         try:
             if paths.get("face"):
-                return HeadTracker(paths["face"], paths.get("pose_full"), paths.get("pose_lite"),
-                                   quality=s.get("quality", "max"), hold_seconds=hold,
-                                   smoothing=float(s.get("smoothing", 0.5)))
+                t = HeadTracker(paths["face"], paths.get("pose_full"), paths.get("pose_lite"),
+                                quality=s.get("quality", "max"), hold_seconds=hold,
+                                smoothing=float(s.get("smoothing", 0.5)))
+                t.learn = self.learner if s.get("learning", True) else None
+                return t
         except Exception as e:
             core.log("tracker failed", traceback.format_exc())
             self.status.emit("error", "tracker_fail:" + str(e))
@@ -356,7 +361,7 @@ class Engine(QThread):
                 t0 = time.perf_counter()
                 layers = self.layers_provider()
                 pmode = s.get("privacy", "standard")          # off | standard | max
-                shield_on = pmode != "off" and privacy_active(layers)
+                shield_on = pmode != "off" and privacy_active(layers) and not has_avatar(layers)
                 seg_needed = needs_segmentation(layers) or (shield_on and pmode == "max")
                 faces = []
                 if self.demo:
@@ -446,3 +451,4 @@ class Engine(QThread):
             self.segmenter.close()
         if self.sweep:
             self.sweep.close()
+        self.learner.save()

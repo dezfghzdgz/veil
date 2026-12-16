@@ -34,7 +34,12 @@ def _post(endpoint, data):
         return json.loads(r.read().decode())
 
 
+BETA = True               # beta: everything unlocked for testers (switch off when the store opens)
+
+
 def is_pro(settings):
+    if BETA:
+        return True
     lic = settings.get("license") or {}
     if not lic.get("key") or not lic.get("valid"):
         return False

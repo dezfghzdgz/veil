@@ -7,3 +7,4 @@ pygrabber>=0.2; sys_platform == "win32"
 sounddevice>=0.4.6
 onnxruntime-directml>=1.17; sys_platform == "win32"
 onnxruntime>=1.17; sys_platform != "win32"
+moderngl>=5.10

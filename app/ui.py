@@ -32,8 +32,9 @@ QMainWindow, #root {{ background: #0c0c11; }}
 #logo {{ font-size: 20px; font-weight: 700; letter-spacing: 1px; }}
 #navbtn {{ border: none; text-align: left; padding: 10px 14px; border-radius: 10px; background: transparent; color: #a3a3b2; font-weight: 600; }}
 #navbtn:hover {{ background: #1a1a24; color: #ececf1; }}
-#navbtn:checked {{ background: #1e1e2b; color: #ffffff; }}
+#navbtn:checked {{ background: #1e1e2b; color: #ffffff; border-left: 3px solid {accent}; padding-left: 11px; }}
 #card {{ background: #15151d; border: 1px solid #22222d; border-radius: 16px; }}
+#card:hover {{ border: 1px solid #2e2e3c; }}
 #preview {{ background: #08080b; border-radius: 14px; }}
 #h1 {{ font-size: 22px; font-weight: 700; }}
 #h2 {{ font-size: 14px; font-weight: 700; color: #ffffff; }}
@@ -75,6 +76,12 @@ QProgressBar {{ background: #1c1c26; border: none; border-radius: 3px; height: 6
 QProgressBar::chunk {{ background: {accent}; border-radius: 3px; }}
 QToolTip {{ background: #1f1f2a; color: #ececf1; border: 1px solid #33333f; border-radius: 8px; padding: 8px; }}
 """
+
+
+def app_icon():
+    from PySide6.QtGui import QIcon
+    p = os.path.join(core.resource_dir(), "assets", "icon.png")
+    return QIcon(p) if os.path.isfile(p) else icon("shield", "#c4b5fd", 32)
 
 
 def help_dot(text):
@@ -438,7 +445,7 @@ class FilterCard(QFrame):
 
 
 class LibraryPage(QWidget):
-    TAGS = ["all", "censor", "cyberpunk", "fun", "privacy", "background", "mine"]
+    TAGS = ["all", "avatar", "censor", "cyberpunk", "fun", "privacy", "background", "mine"]
 
     def __init__(self, win):
         super().__init__()
@@ -462,6 +469,7 @@ class LibraryPage(QWidget):
         addb.setIcon(icon("plus", "#ffffff", 16))
         menu = QMenu(addb)
         menu.addAction(icon("image", size=16), tr("from_image"), win.add_from_image)
+        menu.addAction(icon("star", size=16), tr("add_avatar"), win.add_avatar)
         menu.addAction(icon("package", size=16), tr("import_pkg"), win.import_package)
         addb.setMenu(menu)
         top.addWidget(addb)
@@ -632,6 +640,15 @@ class SettingsPage(QWidget):
         self._row(trk, tr("hold_forever"), self._check("hold_forever", rebuild=True), tr("hold_forever_help"))
         self._row(trk, tr("smoothing"), self._slider(0.0, 1.0, s["smoothing"], "smoothing"), tr("smoothing_help"))
         self._row(trk, tr("debug"), self._check("debug"), tr("debug_help"))
+        lr = self.win.engine.learner
+        self._row(trk, tr("learning"), self._check("learning", rebuild=True), tr("learning_help"))
+        ls = QHBoxLayout()
+        ls.addWidget(label(tr("learned").format(f=lr.n_face, b=lr.n_body), "muted"))
+        ls.addStretch()
+        rb = QPushButton(tr("learn_reset"))
+        rb.clicked.connect(lambda: (lr.reset(), self.win.show_toast(tr("learn_reset_done"))))
+        ls.addWidget(rb)
+        trk.addLayout(ls)
 
         # output
         out = self._section(lay, "live", tr("output"))
@@ -768,6 +785,7 @@ class MainWindow(QMainWindow):
         self.trying: Layer | None = None
         self._restore_layers()
         self.setWindowTitle(core.APP_NAME)
+        self.setWindowIcon(app_icon())
         self.resize(1320, 820)
         self.setMinimumSize(1080, 640)
         self.pro = license.is_pro(self.settings)
@@ -814,9 +832,7 @@ class MainWindow(QMainWindow):
         sv.setSpacing(4)
         logo = QHBoxLayout()
         dot = QLabel()
-        dot.setFixedSize(26, 26)
-        dot.setStyleSheet(f"background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {self.settings['accent']}, stop:1 #111118);"
-                          "border-radius: 8px;")
+        dot.setPixmap(app_icon().pixmap(28, 28))
         logo.addWidget(dot)
         logo.addWidget(label("veil", "logo"))
         logo.addStretch()
@@ -1111,6 +1127,22 @@ class MainWindow(QMainWindow):
             self._after_library_change(f"{tr('added')}: {f.name}")
             self.try_filter(f)
 
+    def add_avatar(self):
+        if not self.pro:
+            self.show_pro()
+            return
+        fn, _ = QFileDialog.getOpenFileName(self, tr("add_avatar"), "", "VRM avatar (*.vrm)")
+        if not fn:
+            return
+        try:
+            f = self.library.add_avatar(fn)
+        except Exception as e:
+            core.log("avatar import", traceback.format_exc())
+            QMessageBox.warning(self, tr("add_avatar"), tr("avatar_bad") + "\n\n" + str(e))
+            return
+        self._after_library_change(f"{tr('added')}: {f.name}")
+        self.try_filter(f)
+
     def import_package(self):
         if not self.pro:
             self.show_pro()
@@ -1228,7 +1260,7 @@ class MainWindow(QMainWindow):
         self.tray = None
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        self.tray = QSystemTrayIcon(icon("shield", "#c4b5fd", 32), self)
+        self.tray = QSystemTrayIcon(app_icon(), self)
         self.tray.setToolTip("Veil")
         m = QMenu()
         m.addAction(tr("tray_open"), self._show_window)

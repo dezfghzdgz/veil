@@ -56,7 +56,8 @@ jobs:
 
       - name: Build exe
         run: >
-          pyinstaller --noconfirm --windowed --name Veil
+          pyinstaller --noconfirm --windowed --name Veil --icon assets/icon.ico
+          --add-data "assets;assets"
           --add-data "models;models"
           --add-data "vcam;vcam"
           --add-data "app/builtin_filters;app/builtin_filters"
@@ -64,6 +65,8 @@ jobs:
           --collect-all pyvirtualcam
           --collect-all _sounddevice_data
           --collect-all onnxruntime
+          --collect-all moderngl
+          --collect-all glcontext
           --hidden-import pygrabber.dshow_graph
           main.py
 

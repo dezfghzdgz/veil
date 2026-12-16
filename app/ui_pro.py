@@ -32,7 +32,8 @@ class ProPage(QWidget):
         v.setContentsMargins(26, 22, 26, 22)
         v.setSpacing(16)
         v.addWidget(_l("Veil Pro", "h1"))
-        state = _l(tr("pro_active") if win.pro else tr("pro_free"), "chipOn" if win.pro else "chip")
+        state = _l(tr("beta_unlocked") if license.BETA else (tr("pro_active") if win.pro else tr("pro_free")),
+                   "chipOn" if win.pro else "chip")
         state.setWordWrap(False)
         row = QHBoxLayout()
         row.addWidget(state)

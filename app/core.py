@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 def resource_dir():
@@ -119,7 +119,8 @@ DEFAULTS = {
     "debug": False,
     "vcam": False,
     "vcam_backend": "veil",     # veil | obs
-    "hold_forever": False,
+    "hold_forever": True,
+    "learning": True,
     "privacy": "standard",      # off | standard | max
     "safety_delay": 2,          # frames held back so a found head is filtered on earlier frames too
     "cover_others": True,       # hide faces of other people too
