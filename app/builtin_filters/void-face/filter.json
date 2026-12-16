@@ -1,0 +1,16 @@
+{
+  "id": "void-face",
+  "name": "Void Face",
+  "type": "void",
+  "author": "Veil",
+  "tags": [
+    "privacy",
+    "censor",
+    "fun"
+  ],
+  "params": {
+    "area": "head",
+    "eye_glow": 0.8,
+    "color": "#ff2240"
+  }
+}

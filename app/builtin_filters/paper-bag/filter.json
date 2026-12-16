@@ -1,0 +1,18 @@
+{
+  "id": "paper-bag",
+  "name": "Paper Bag",
+  "type": "image",
+  "author": "Veil",
+  "tags": [
+    "privacy",
+    "fun"
+  ],
+  "params": {
+    "size": 1.25,
+    "anchor": "face",
+    "offset_y": -1.6,
+    "wrap": true,
+    "around": 125
+  },
+  "image": "overlay.png"
+}

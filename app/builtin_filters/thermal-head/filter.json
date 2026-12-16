@@ -1,0 +1,14 @@
+{
+  "id": "thermal-head",
+  "name": "Thermal Head",
+  "type": "colormap",
+  "author": "Veil",
+  "tags": [
+    "privacy",
+    "fun"
+  ],
+  "params": {
+    "palette": "thermal",
+    "area": "head"
+  }
+}

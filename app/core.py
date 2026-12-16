@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 def resource_dir():
@@ -40,6 +40,8 @@ MODELS = {
                   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"),
     "pose_lite": ("pose_landmarker_lite.task",
                   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"),
+    "facedet": ("blaze_face_short_range.tflite",
+                "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite"),
     "seg": ("selfie_segmenter.tflite",
             "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite"),
 }
@@ -118,6 +120,10 @@ DEFAULTS = {
     "vcam": False,
     "vcam_backend": "veil",     # veil | obs
     "hold_forever": False,
+    "privacy": "standard",      # off | standard | max
+    "safety_delay": 2,          # frames held back so a found head is filtered on earlier frames too
+    "cover_others": True,       # hide faces of other people too
+    "shield_style": "pixel",    # pixel | blur | black
     "brightness": 0.0,
     "contrast": 1.0,
     "saturation": 1.0,

@@ -1,0 +1,12 @@
+{
+  "id": "vhs",
+  "name": "VHS Tape",
+  "type": "vhs",
+  "author": "Veil",
+  "tags": [
+    "fun"
+  ],
+  "params": {
+    "strength": 0.6
+  }
+}

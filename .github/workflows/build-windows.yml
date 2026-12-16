@@ -11,6 +11,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # ---- Veil Camera (own virtual camera, built from MIT "softcam") ----
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build Veil Camera driver
+        shell: pwsh
+        run: |
+          git clone https://github.com/tshino/softcam.git softcam
+          cd softcam
+          git checkout 9f249cf8620a52f4f43a18fb91c8120aeeee5b3b
+          Get-ChildItem src -Recurse -Include *.cpp,*.h | ForEach-Object {
+            $t = Get-Content $_.FullName -Raw
+            $t = $t -replace 'DirectShow Softcam', 'Veil Camera'
+            $t = $t -replace '0xaef3b972, 0x5fa5, 0x4647, 0x95, 0x71, 0x35, 0x8e, 0xb4, 0x72, 0xbc, 0x9e', '0x76d74c94, 0x749b, 0x41ec, 0x97, 0x7d, 0x91, 0x3c, 0x3f, 0x0b, 0x46, 0x9b'
+            Set-Content -Path $_.FullName -Value $t -NoNewline
+          }
+          nuget restore softcam.sln
+          msbuild /m /p:Configuration=Release /p:Platform=x64 softcam.sln
+          msbuild /m /p:Configuration=Release /p:Platform=Win32 softcam.sln
+          cd ..
+          New-Item -ItemType Directory -Force -Path vcam/x64, vcam/x86 | Out-Null
+          Copy-Item softcam/x64/Release/softcam.dll vcam/x64/softcam.dll
+          Copy-Item softcam/Win32/Release/softcam.dll vcam/x86/softcam.dll
+
+      # ---- App ----
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -27,11 +51,14 @@ jobs:
           Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task -OutFile models/face_landmarker.task
           Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task -OutFile models/pose_landmarker_full.task
           Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task -OutFile models/pose_landmarker_lite.task
+          Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite -OutFile models/blaze_face_short_range.tflite
+          Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite -OutFile models/selfie_segmenter.tflite
 
       - name: Build exe
         run: >
           pyinstaller --noconfirm --windowed --name Veil
           --add-data "models;models"
+          --add-data "vcam;vcam"
           --add-data "app/builtin_filters;app/builtin_filters"
           --collect-all mediapipe
           --collect-all pyvirtualcam

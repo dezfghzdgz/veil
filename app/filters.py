@@ -67,6 +67,18 @@ TYPE_PARAMS = {
         ("glow", "p_glow", "float", 0.0, 1.0),
         ("color", "p_color", "color", 0, 0),
     ],
+    "void": [
+        ("area", "p_area", "choice:face,head", 0, 0),
+        ("eye_glow", "p_eye_glow", "float", 0.0, 1.0),
+        ("color", "p_color", "color", 0, 0),
+    ],
+    "colormap": [
+        ("palette", "p_palette", "choice:thermal,night,ocean,pink", 0, 0),
+        ("area", "p_area", "choice:face,head", 0, 0),
+    ],
+    "vhs": [
+        ("strength", "p_strength", "float", 0.0, 1.0),
+    ],
     "bg_blur": [
         ("strength", "p_strength", "float", 0.0, 1.0),
     ],
@@ -83,6 +95,7 @@ TYPE_PARAMS = {
         ("offset_y", "p_offset_y", "float", -8.0, 8.0),
         ("anchor", "p_anchor", "choice:eyes,face,forehead,mouth,chin", 0, 0),
         ("wrap", "p_wrap", "bool", 0, 1),
+        ("around", "p_around", "float", 0.0, 170.0),
     ],
 }
 
@@ -92,10 +105,13 @@ DEFAULT_PARAMS = {
     "blur": {"strength": 0.7, "area": "face"},
     "noise": {"strength": 0.8, "area": "face"},
     "visor": {"height": 1.0, "glow": 0.7, "color": "#18f0ff"},
+    "void": {"area": "head", "eye_glow": 0.8, "color": "#ff2240"},
+    "colormap": {"palette": "thermal", "area": "head"},
+    "vhs": {"strength": 0.6},
     "bg_blur": {"strength": 0.7},
     "bg_color": {"color": "#0b0d1a", "grid": True, "edge_glow": 0.6, "glow_color": "#ff2bd6"},
     "bg_image": {"dim": 0.0},
-    "image": {"size": 1.0, "offset_y": 0.0, "anchor": "eyes", "wrap": True},
+    "image": {"size": 1.0, "offset_y": 0.0, "anchor": "eyes", "wrap": True, "around": 0.0},
 }
 
 
@@ -413,6 +429,7 @@ def eye_polys(st: HeadState, scale=1.35):
 # Renderer
 # ----------------------------------------------------------------------------
 BG_TYPES = ("bg_blur", "bg_color", "bg_image")
+FRAME_TYPES = ("vhs",)          # whole-picture effects, drawn even without a head
 
 
 def needs_segmentation(layers):
@@ -429,7 +446,9 @@ class Renderer:
         for L in layers:
             if not L.enabled or L.opacity <= 0:
                 continue
-            if L.fdef.type in BG_TYPES:
+            if L.fdef.type in FRAME_TYPES:
+                a = float(L.opacity)
+            elif L.fdef.type in BG_TYPES:
                 a = float(L.opacity)
                 if st.seg is None:
                     continue
@@ -623,6 +642,75 @@ class Renderer:
         line = cv2.bitwise_and(line, mask)
         blend_color(out, col, line, a * 0.8)
 
+    # -------------------------------------------------------- void / colormap / vhs
+    def _r_void(self, out, st, p, a, t, L):
+        """Faceless: the head becomes a dark shape with two glowing eyes."""
+        mask = region_mask(st, out.shape, p.get("area", "head"))
+        mask = cv2.dilate(mask, np.ones((9, 9), np.uint8))
+        blend_color(out, (8, 8, 10), mask, a)
+        g = float(p.get("eye_glow", 0.8))
+        if g <= 0:
+            return
+        col = hex_to_bgr(p.get("color", "#ff2240"))
+        em = np.zeros(out.shape[:2], np.uint8)
+        for key, side in (("eye_r", -1), ("eye_l", 1)):
+            ex, ey, ez = MODEL[key]
+            if facing(st, np.array([[ex, ey, ez]]), np.array([[0.35 * side, 0, -1.0]]))[0] < 0.1:
+                continue
+            poly = st.project([(ex + 1.5 * math.cos(q), ey + 0.45 * math.sin(q), ez - 1.0) for q in np.linspace(0, 6.28, 16)])
+            cv2.fillPoly(em, [np.round(poly).astype(np.int32)], 255, cv2.LINE_AA)
+        r = roi_of(em, pad=40)
+        if r is None:
+            return
+        x0, y0, x1, y1 = r
+        sub = em[y0:y1, x0:x1]
+        glow = cv2.GaussianBlur(sub, (0, 0), 6)
+        glow = cv2.max(glow, sub)
+        gm = np.zeros_like(em)
+        gm[y0:y1, x0:x1] = np.clip(glow.astype(np.float32) * (1.2 * g + 0.3), 0, 255).astype(np.uint8)
+        gm = cv2.bitwise_and(gm, mask)
+        blend_color(out, col, gm, a)
+
+    _PALETTES = {"thermal": cv2.COLORMAP_INFERNO, "night": cv2.COLORMAP_DEEPGREEN, "ocean": cv2.COLORMAP_OCEAN,
+                 "pink": cv2.COLORMAP_MAGMA}
+
+    def _r_colormap(self, out, st, p, a, t, L):
+        mask = region_mask(st, out.shape, p.get("area", "head"))
+        r = roi_of(mask, pad=2)
+        if r is None:
+            return
+        x0, y0, x1, y1 = r
+        g = cv2.cvtColor(out[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+        # coarse + equalised = shape stays, identity goes
+        small = cv2.resize(g, (max(4, (x1 - x0) // 10), max(4, (y1 - y0) // 10)), interpolation=cv2.INTER_AREA)
+        small = cv2.equalizeHist(small)
+        g = cv2.resize(small, (x1 - x0, y1 - y0), interpolation=cv2.INTER_CUBIC)
+        cm = cv2.applyColorMap(g, self._PALETTES.get(p.get("palette", "thermal"), cv2.COLORMAP_INFERNO))
+        full = out.copy()
+        full[y0:y1, x0:x1] = cm
+        blend_mask(out, full, mask, a)
+
+    def _r_vhs(self, out, st, p, a, t, L):
+        s = float(p.get("strength", 0.6)) * a
+        if s <= 0:
+            return
+        h, w = out.shape[:2]
+        g = np.random.default_rng(int(t * 24))
+        sh = max(1, int(3 * s))
+        b, gch, r = cv2.split(out)
+        r = np.roll(r, sh, axis=1)
+        b = np.roll(b, -sh, axis=1)
+        o = cv2.merge([b, gch, r])
+        o[::2] = (o[::2] * (1 - 0.18 * s)).astype(np.uint8)
+        for _ in range(int(1 + 3 * s)):
+            y = int(g.integers(0, h - 4))
+            hh = int(g.integers(2, 10))
+            o[y:y + hh] = np.roll(o[y:y + hh], int(g.integers(-20, 20) * s), axis=1)
+        n = g.integers(0, int(30 * s) + 1, (h // 2, w // 2), dtype=np.uint8)
+        n = cv2.resize(n, (w, h), interpolation=cv2.INTER_NEAREST)
+        o = cv2.add(o, cv2.merge([n, n, n]))
+        out[:] = o
+
     # -------------------------------------------------------- background
     @staticmethod
     def _bg_mask(st, a):
@@ -696,6 +784,8 @@ class Renderer:
         if p.get("wrap", True):
             # wrap the picture around the head surface in vertical strips
             th_half = min(math.radians(170), (width_cm / 2) / ((HEAD_A + HEAD_B) / 2))
+            if p.get("around"):
+                th_half = math.radians(float(p["around"]))  # wrap this far round the head (degrees each side)
             n = 14
             ths = np.linspace(-th_half, th_half, n + 1)
             for i in range(n):

@@ -6,6 +6,8 @@ the tracker instead of crashing the app.
 """
 from __future__ import annotations
 
+import collections
+import copy
 import math
 import sys
 import time
@@ -17,6 +19,7 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
 from . import core, vcam
+from .shield import FaceSweep, apply_shield, build_cover_mask, privacy_active
 from .filters import Renderer, draw_debug, draw_dummy_head, dummy_seg, dummy_state, needs_segmentation
 from .tracker import HeadTracker
 
@@ -183,6 +186,8 @@ class Engine(QThread):
         self.vcam_blocked = False
         self.demo = False
         self.segmenter = None
+        self.sweep = None
+        self.buffer = collections.deque()
 
     def request_reopen(self):
         self._reopen = True
@@ -228,6 +233,30 @@ class Engine(QThread):
             self._close_vcam()
             if not want:
                 self.status.emit("info", "vcam_off")
+
+    def _emit(self, out, st, s, w, h, target_fps):
+        # virtual camera (what Discord / Teams / OBS see)
+        self._vcam_sync(w, h, target_fps)
+        if self.vcam is not None:
+            try:
+                self.vcam.send(cv2.flip(out, 1) if s.get("mirror_output") else out)
+            except Exception as e:
+                core.log("vcam send", traceback.format_exc())
+                self._close_vcam()
+                self.vcam_blocked = True
+                self.status.emit("error", f"vcam_fail:{s.get('vcam_backend', 'veil')}:{e}")
+        prev = out
+        if s.get("debug"):
+            prev = out.copy()
+            draw_debug(prev, st)
+        if s.get("mirror_preview", True):
+            prev = cv2.flip(prev, 1)
+        if prev.shape[1] > 960:
+            sc = 960 / prev.shape[1]
+            prev = cv2.resize(prev, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(prev, cv2.COLOR_BGR2RGB)
+        img = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
+        self.frame_ready.emit(img)
 
     def _build_tracker(self, paths, old):
         if old:
@@ -279,6 +308,7 @@ class Engine(QThread):
                     self._reopen = False
                     if cap:
                         cap.release()
+                    self.buffer.clear()
                     self.status.emit("loading", "opening_camera")
                     cap = open_camera(int(s.get("camera_index", 0)), w, h, target_fps)
                     self.demo = cap is None
@@ -286,12 +316,17 @@ class Engine(QThread):
                     self.status.emit("error" if self.demo else "ok", "no_camera" if self.demo else "camera_ok")
 
                 t0 = time.perf_counter()
-                seg_needed = needs_segmentation(self.layers_provider())
+                layers = self.layers_provider()
+                pmode = s.get("privacy", "standard")          # off | standard | max
+                shield_on = pmode != "off" and privacy_active(layers)
+                seg_needed = needs_segmentation(layers) or (shield_on and pmode == "max")
+                faces = []
                 if self.demo:
                     time.sleep(1 / 30)
                     tt = time.monotonic() - demo_t0
                     st = dummy_state(w, h, yaw=170 * math.sin(tt * 0.6), pitch=-6 + 6 * math.sin(tt * 0.7),
                                      roll=6 * math.sin(tt * 0.5), dist=62)
+                    st.locked = True
                     frame = draw_dummy_head(w, h, st)
                     st.seg = dummy_seg(frame, w, h) if seg_needed else None
                 else:
@@ -303,7 +338,7 @@ class Engine(QThread):
                         continue
                     h, w = frame.shape[:2]
                     frame = self.adjust.apply(frame, s)
-                    st = tracker.update(frame)
+                    st = copy.copy(tracker.update(frame))
                     st.seg = None
                     if seg_needed and paths.get("seg"):
                         try:
@@ -312,36 +347,37 @@ class Engine(QThread):
                             st.seg = self.segmenter(frame, st)
                         except Exception:
                             core.log("segmentation", traceback.format_exc())
-                            st.seg = None
+                    if shield_on and paths.get("facedet"):
+                        try:
+                            if self.sweep is None:
+                                self.sweep = FaceSweep(paths["facedet"])
+                            faces = self.sweep(frame)
+                        except Exception:
+                            core.log("face sweep", traceback.format_exc())
 
-                out = self.renderer.render(frame, st, self.layers_provider())
-                out = self.framing.apply(out, st, s)
+                # safety delay: hold a few frames so a head found now also
+                # gets the filter on the frames just before it
+                delay = int(s.get("safety_delay", 2)) if (shield_on and not self.demo) else 0
+                self.buffer.append((frame, st, faces))
+                while len(self.buffer) > delay:
+                    frame_o, st_o, faces_o = self.buffer.popleft()
+                    borrowed = False
+                    if not st_o.locked:
+                        later = next((b[1] for b in self.buffer if b[1].locked), None)
+                        if later is not None:
+                            seg_keep = st_o.seg
+                            st_o = copy.copy(later)
+                            st_o.seg = seg_keep
+                            borrowed = True
+                    out = self.renderer.render(frame_o, st_o, layers)
+                    if shield_on:
+                        locked = st_o.locked and not (borrowed and pmode == "max")
+                        cmask = build_cover_mask(out.shape, st_o, locked, faces_o, st_o.seg, pmode,
+                                                 bool(s.get("cover_others", True)))
+                        out = apply_shield(out, cmask, s.get("shield_style", "pixel"))
+                    out = self.framing.apply(out, st_o, s)
+                    self._emit(out, st_o, s, w, h, target_fps)
                 proc_ms = (time.perf_counter() - t0) * 1000
-
-                # virtual camera (what Discord / Teams / OBS see)
-                self._vcam_sync(w, h, target_fps)
-                if self.vcam is not None:
-                    try:
-                        self.vcam.send(cv2.flip(out, 1) if s.get("mirror_output") else out)
-                    except Exception as e:
-                        core.log("vcam send", traceback.format_exc())
-                        self._close_vcam()
-                        self.vcam_blocked = True
-                        self.status.emit("error", f"vcam_fail:{s.get('vcam_backend', 'veil')}:{e}")
-
-                # preview
-                prev = out
-                if s.get("debug"):
-                    prev = out.copy()
-                    draw_debug(prev, st)
-                if s.get("mirror_preview", True):
-                    prev = cv2.flip(prev, 1)
-                if prev.shape[1] > 960:
-                    sc = 960 / prev.shape[1]
-                    prev = cv2.resize(prev, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
-                rgb = cv2.cvtColor(prev, cv2.COLOR_BGR2RGB)
-                img = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
-                self.frame_ready.emit(img)
 
                 fps_n += 1
                 now = time.monotonic()
@@ -370,3 +406,5 @@ class Engine(QThread):
             tracker.close()
         if self.segmenter:
             self.segmenter.close()
+        if self.sweep:
+            self.sweep.close()

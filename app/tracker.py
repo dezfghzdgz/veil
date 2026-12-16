@@ -64,9 +64,10 @@ POSE_IDX = {
     "mouth_l": 9,
     "mouth_r": 10,
 }
-BODY_IDX = {"shoulder_l": 11, "shoulder_r": 12}
+BODY_IDX = {"shoulder_l": 11, "shoulder_r": 12, "hip_l": 23, "hip_r": 24}
 MIRROR = {"eye_l": "eye_r", "eye_r": "eye_l", "ear_l": "ear_r", "ear_r": "ear_l",
-          "mouth_l": "mouth_r", "mouth_r": "mouth_l", "shoulder_l": "shoulder_r", "shoulder_r": "shoulder_l"}
+          "mouth_l": "mouth_r", "mouth_r": "mouth_l", "shoulder_l": "shoulder_r", "shoulder_r": "shoulder_l",
+          "hip_l": "hip_r", "hip_r": "hip_l"}
 RY180 = np.diag([-1.0, 1.0, -1.0])
 
 
@@ -177,6 +178,7 @@ class HeadState:
     alpha: float = 0.0            # 0..1 visibility (fades out when truly lost)
     face_pts: np.ndarray | None = None  # 478x2 pixel landmarks when the face mesh is valid
     keypoints: dict | None = None # model key -> (x, y) pixel used this frame (debug)
+    locked: bool = False          # True only when face or body actually sees the head this frame
     seg: np.ndarray | None = None # person mask 0..255 (uint8), set by the engine when needed
 
     @property
@@ -270,6 +272,7 @@ class HeadTracker:
         self.K = None
         self.prev_q = None
         self.rejects = 0
+        self._unlocked_since = None
         for f in (self.f_t, self.f_q, self.f_face):
             f.reset()
 
@@ -307,11 +310,14 @@ class HeadTracker:
                 for k, i in list(POSE_IDX.items()) + list(BODY_IDX.items()):
                     p = lm[i]
                     vis = min(getattr(p, "visibility", 1.0) or 0.0, getattr(p, "presence", 1.0) or 1.0)
-                    if -0.2 <= p.x <= 1.2 and -0.2 <= p.y <= 1.2:
+                    # keep points outside the picture too: the body model still
+                    # knows where the head is when it is above / beside the frame
+                    if math.isfinite(p.x) and math.isfinite(p.y) and -1.5 <= p.x <= 2.5 and -1.5 <= p.y <= 2.5:
                         pose_kp[k] = (np.array([p.x * w, p.y * h]), float(vis))
                 if getattr(pr, "pose_world_landmarks", None):
                     wl = pr.pose_world_landmarks[0]
-                    pose_world = {k: np.array([wl[i].x, wl[i].y, wl[i].z]) for k, i in POSE_IDX.items()}
+                    pose_world = {k: np.array([wl[i].x, wl[i].y, wl[i].z])
+                                  for k, i in list(POSE_IDX.items()) + list(BODY_IDX.items())}
         self._last_world = pose_world
         return face_kp, face_pts, pose_kp
 
@@ -426,6 +432,56 @@ class HeadTracker:
             return None
         return res[0], res[1], 0.0
 
+    def _solve_shoulders(self, pose_kp, world, dt):
+        """Head pose from the torso when the head itself is not visible."""
+        need = ("shoulder_l", "shoulder_r")
+        if not all(k in world and k in pose_kp for k in need):
+            return None
+        if min(pose_kp[k][1] for k in need) < 0.4:
+            return None
+        wl, wr = world["shoulder_l"] * 100, world["shoulder_r"] * 100
+        X = wl - wr
+        if np.linalg.norm(X) < 5:
+            return None
+        X /= np.linalg.norm(X)
+        sh_mid = (wl + wr) / 2
+        hips = all(k in world and k in pose_kp for k in ("hip_l", "hip_r"))
+        D = ((world["hip_l"] + world["hip_r"]) * 50 - sh_mid) if hips else np.array([0, 1.0, 0])
+        Y = D - (D @ X) * X
+        if np.linalg.norm(Y) < 1e-6:
+            return None
+        Y /= np.linalg.norm(Y)
+        Z = np.cross(X, Y)
+        R = np.column_stack([X, Y, Z])
+        cands = [R, R @ RY180]
+        if self.raw_rvec is not None:
+            pred = rot_apply(self.vel_r * dt, self.raw_rvec)
+            R = min(cands, key=lambda c: rot_angle_between(pred, cv2.Rodrigues(c)[0]))
+        # 2D head centre above the shoulders along the torso direction
+        p_l, p_r = pose_kp["shoulder_l"][0], pose_kp["shoulder_r"][0]
+        sh2 = (p_l + p_r) / 2
+        if hips:
+            hip2 = (pose_kp["hip_l"][0] + pose_kp["hip_r"][0]) / 2
+            up2 = sh2 - hip2
+            torso_cm = np.linalg.norm((D)[:2])
+            torso_px = np.linalg.norm(up2)
+        else:
+            up2 = np.array([0.0, -1.0]) * np.linalg.norm(p_l - p_r) * 1.4
+            torso_cm = torso_px = 0
+        head2 = sh2 + up2 * 0.48
+        sw_cm = np.linalg.norm((wl - wr)[:2])
+        sw_px = np.linalg.norm(p_l - p_r)
+        if sw_cm > 14 and sw_px > 8:
+            z = self.K[0, 0] * sw_cm / sw_px
+        elif torso_cm > 15 and torso_px > 8:
+            z = self.K[0, 0] * torso_cm / torso_px
+        else:
+            z = float(self.raw_tvec[2]) if self.raw_tvec is not None else 80.0
+        if not (15 < z < 500):
+            return None
+        tv = np.array([(head2[0] - self.K[0, 2]) * z / self.K[0, 0], (head2[1] - self.K[1, 2]) * z / self.K[1, 1], z])
+        return cv2.Rodrigues(R)[0].reshape(3), tv, 0.0
+
     def _accept(self, rv, tv, t):
         """Reject sudden flips (PnP ambiguity) unless they persist for a few frames."""
         if self.raw_rvec is not None and self.last_good_t is not None and t - self.last_good_t < 0.5:
@@ -458,10 +514,18 @@ class HeadTracker:
         # 2) body (profile, looking away, back to the camera)
         if solved is None and pose_kp:
             kp = {k: v[0] for k, v in pose_kp.items() if k in MODEL and v[1] > 0.6}
-            if pose_world:
+            W_, H_ = (self.K[0, 2] * 2, self.K[1, 2] * 2)
+            head_in = [k for k in POSE_IDX if k in pose_kp
+                       and -0.03 * W_ <= pose_kp[k][0][0] <= 1.03 * W_ and -0.03 * H_ <= pose_kp[k][0][1] <= 1.03 * H_]
+            if pose_world and len(head_in) >= 3:
                 solved = self._solve_body3d(pose_kp, pose_world, dt, face_seen=face_kp is not None)
                 kp = {k: v[0] for k, v in pose_kp.items() if k in MODEL}
-            elif len(kp) >= 5:
+            if solved is None and pose_world:
+                # head out of the picture / hidden: work it out from shoulders + hips
+                solved = self._solve_shoulders(pose_kp, pose_world, dt)
+                if solved:
+                    kp = {k: v[0] for k, v in pose_kp.items() if k in BODY_IDX}
+            if solved is None and not pose_world and len(kp) >= 5:
                 solved = self._solve(kp, use_guess=True)
             if solved:
                 source, kp_used = "body", kp
@@ -502,7 +566,7 @@ class HeadTracker:
         st = self.state
         st.K = self.K
         if self.raw_tvec is None:
-            st.ok, st.alpha, st.source = False, 0.0, "none"
+            st.ok, st.alpha, st.source, st.locked = False, 0.0, "none", False
             self.prev_gray = gray
             return st
 
@@ -516,11 +580,23 @@ class HeadTracker:
             target_alpha = 1.0
         else:
             target_alpha = 0.0
-        st.alpha = st.alpha + (target_alpha - st.alpha) * min(1.0, dt * (12 if target_alpha > st.alpha else 4))
+        if target_alpha >= st.alpha:
+            st.alpha = target_alpha          # appear instantly - never a half-visible frame
+        else:
+            st.alpha = st.alpha + (target_alpha - st.alpha) * min(1.0, dt * 4)
+        locked = source in ("face", "body")
+        if locked and self._unlocked_since is not None and t - self._unlocked_since > 0.12:
+            # coming back after a gap: jump straight to the new position (no smoothing lag)
+            self.f_t.reset()
+            self.f_q.reset()
+            self.f_face.reset()
+            self.prev_q = None
+        self._unlocked_since = None if locked else (self._unlocked_since if self._unlocked_since is not None else t)
+        st.locked = locked
         if st.alpha < 0.02 and target_alpha == 0.0:
             self.raw_tvec = None
             self.raw_rvec = None
-            st.ok, st.source = False, "none"
+            st.ok, st.source, st.locked = False, "none", False
             for f in (self.f_t, self.f_q, self.f_face):
                 f.reset()
             self.prev_gray = gray

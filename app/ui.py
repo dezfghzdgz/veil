@@ -563,6 +563,28 @@ class SettingsPage(QWidget):
         rr.addWidget(reset)
         im.addLayout(rr)
 
+        # privacy shield
+        pv = self._section(lay, "eye_off", tr("privacy"))
+        pm = QComboBox()
+        for k in ("off", "standard", "max"):
+            pm.addItem(tr("pm_" + k), k)
+        pm.setCurrentIndex(max(0, pm.findData(s.get("privacy", "standard"))))
+        pm.currentIndexChanged.connect(lambda i: self._set("privacy", pm.itemData(i)))
+        self._row(pv, tr("privacy_mode"), pm, tr("privacy_help"))
+        dl = QComboBox()
+        for n in (0, 1, 2, 3):
+            dl.addItem(f"{n} ({n * 33} ms)", n)
+        dl.setCurrentIndex(max(0, dl.findData(int(s.get("safety_delay", 2)))))
+        dl.currentIndexChanged.connect(lambda i: self._set("safety_delay", dl.itemData(i)))
+        self._row(pv, tr("safety_delay"), dl, tr("safety_delay_help"))
+        self._row(pv, tr("cover_others"), self._check("cover_others"), tr("cover_others_help"))
+        sty = QComboBox()
+        for k in ("pixel", "blur", "black"):
+            sty.addItem(tr("st_" + k), k)
+        sty.setCurrentIndex(max(0, sty.findData(s.get("shield_style", "pixel"))))
+        sty.currentIndexChanged.connect(lambda i: self._set("shield_style", sty.itemData(i)))
+        self._row(pv, tr("shield_style"), sty)
+
         # tracking
         trk = self._section(lay, "eye", tr("tracking"))
         q = QComboBox()
@@ -589,9 +611,12 @@ class SettingsPage(QWidget):
         inst.clicked.connect(win.install_veil_camera)
         logs = QPushButton(tr("open_logs"))
         logs.clicked.connect(win.open_logs)
+        diag = QPushButton(tr("vcam_check"))
+        diag.clicked.connect(win.vcam_diagnose)
         rr2 = QHBoxLayout()
         rr2.addStretch()
         rr2.addWidget(logs)
+        rr2.addWidget(diag)
         rr2.addWidget(inst)
         out.addLayout(rr2)
         self._row(out, tr("mirror_preview"), self._check("mirror_preview"))
@@ -876,6 +901,49 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, tr("vcam"), tr("vcam_installed"))
         else:
             QMessageBox.warning(self, tr("vcam"), tr("vcam_install_failed"))
+
+    def vcam_diagnose(self):
+        from . import vcam
+        yes, no = "✔", "✖"
+        built = vcam.veil_supported()
+        reg = vcam.is_registered()
+        sending = self.engine.vcam is not None
+        conn = self.engine.vcam.connected() if sending else None
+        lines = [
+            f"{yes if built else no}  {tr('d_built')}",
+            f"{yes if reg else no}  {tr('d_registered')}",
+            f"{yes if self.settings.get('vcam') else no}  {tr('d_enabled')}",
+            f"{yes if sending else no}  {tr('d_sending')}",
+            f"{yes if conn else '–'}  {tr('d_connected')}",
+            "",
+        ]
+        if not built:
+            lines.append(tr("d_fix_build"))
+        elif not reg:
+            lines.append(tr("d_fix_register"))
+        elif not self.settings.get("vcam"):
+            lines.append(tr("d_fix_enable"))
+        else:
+            lines.append(tr("d_fix_discord"))
+        box = QMessageBox(self)
+        box.setWindowTitle(tr("vcam_check"))
+        box.setText("\n".join(lines))
+        fix = None
+        if built and not reg:
+            fix = box.addButton(tr("vcam_install"), QMessageBox.AcceptRole)
+        elif built and reg and not self.settings.get("vcam"):
+            fix = box.addButton(tr("d_turn_on"), QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Close)
+        box.exec()
+        if fix is not None and box.clickedButton() == fix:
+            if not reg:
+                self.install_veil_camera()
+            else:
+                self.settings["vcam"] = True
+                self.settings["vcam_backend"] = "veil"
+                self.settings.save()
+                self.sync_vcam_toggle()
+                self.engine.request_vcam_reset()
 
     def open_logs(self):
         try:
