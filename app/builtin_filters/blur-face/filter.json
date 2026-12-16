@@ -1,0 +1,14 @@
+{
+  "id": "blur-face",
+  "name": "Blur Face",
+  "type": "blur",
+  "author": "Veil",
+  "tags": [
+    "censor",
+    "privacy"
+  ],
+  "params": {
+    "strength": 0.8,
+    "area": "face"
+  }
+}

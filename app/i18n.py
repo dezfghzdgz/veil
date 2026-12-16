@@ -1,0 +1,83 @@
+T = {
+    "en": {
+        "nav_live": "Live", "nav_library": "Library", "nav_settings": "Settings",
+        "vcam": "Virtual camera", "vcam_help": "Sends the filtered video as a camera.\nIn Discord / Teams / OBS / Zoom pick \"OBS Virtual Camera\".\nNeeds OBS Studio installed (it doesn't have to run).",
+        "layers": "Layers", "layers_help": "Filters on top of each other.\nTop of the list is drawn last.\nCombine as many as you like.",
+        "no_layers": "No filters yet", "open_library": "Open library",
+        "selected": "Selected filter", "save_mine": "Save as my filter", "opacity": "Opacity",
+        "trying": "Trying", "add": "Add", "cancel": "Cancel", "try": "Try",
+        "search": "Search filters", "all": "All", "tag_censor": "Censor", "tag_cyberpunk": "Cyberpunk",
+        "tag_fun": "Fun", "tag_privacy": "Privacy", "tag_mine": "Mine",
+        "add_filter": "Add filter", "from_image": "From image (PNG)", "import_pkg": "Import .veil file",
+        "export": "Export", "duplicate": "Duplicate", "delete": "Delete",
+        "delete_q": "Delete this filter?", "builtin": "Built-in",
+        "camera": "Camera", "camera_help": "Which webcam to use.", "resolution": "Resolution", "fps": "FPS",
+        "tracking": "Tracking", "quality": "Quality",
+        "quality_help": "Max = face + body model every frame.\nHolds best when you turn your head.\nFast = less CPU.",
+        "q_fast": "Fast", "q_balanced": "Balanced", "q_max": "Max stability",
+        "hold": "Hold when lost", "hold_help": "How long the filter stays when the camera\nloses your head completely (seconds).",
+        "smoothing": "Smoothing", "smoothing_help": "Left = instant, can shake.\nRight = smooth, tiny delay.",
+        "debug": "Show tracking points", "debug_help": "Draws what the tracker sees.\nOnly in the preview, never in the output.",
+        "output": "Output", "mirror_preview": "Mirror preview", "mirror_output": "Mirror output",
+        "mirror_output_help": "Usually off: other people should see you\nthe right way round.",
+        "look": "Look", "language": "Language", "accent": "Accent colour",
+        "src_demo": "Demo", "src_face": "Face", "src_body": "Profile", "src_flow": "Motion", "src_hold": "Holding", "src_none": "No head",
+        "loading_models": "Preparing tracking models…", "opening_camera": "Opening camera…",
+        "camera_ok": "Camera ready", "no_camera": "No camera - demo head", "camera_lost": "Camera disconnected",
+        "vcam_off": "Virtual camera off",
+        "vcam_fail": "Virtual camera failed. Install OBS Studio, then try again.",
+        "models_fail": "Could not download models - check internet", "tracker_fail": "Tracker failed",
+        "p_glitch": "Glitch", "p_height": "Height", "p_width": "Width", "p_offset_y": "Position",
+        "p_eyes": "Eye holes", "p_color": "Colour", "p_strength": "Strength", "p_area": "Area",
+        "p_glow": "Glow", "p_size": "Size", "p_anchor": "Pinned to", "p_wrap": "Wrap around head",
+        "face": "Face", "head": "Whole head", "eyes": "Eyes", "forehead": "Forehead", "mouth": "Mouth", "chin": "Chin",
+        "added": "Added", "saved": "Saved to library", "imported": "Imported", "exported": "Exported",
+        "move_up": "Move up", "move_down": "Move down", "remove": "Remove", "toggle": "Show / hide",
+    },
+    "cs": {
+        "nav_live": "Živě", "nav_library": "Knihovna", "nav_settings": "Nastavení",
+        "vcam": "Virtuální kamera", "vcam_help": "Posílá video s filtrem jako kameru.\nV Discordu / Teams / OBS / Zoomu vyber \"OBS Virtual Camera\".\nPotřebuje nainstalované OBS Studio (nemusí běžet).",
+        "layers": "Vrstvy", "layers_help": "Filtry přes sebe.\nHorní v seznamu se kreslí poslední.\nKombinuj kolik chceš.",
+        "no_layers": "Zatím žádné filtry", "open_library": "Otevřít knihovnu",
+        "selected": "Vybraný filtr", "save_mine": "Uložit jako můj filtr", "opacity": "Krytí",
+        "trying": "Zkoušíš", "add": "Přidat", "cancel": "Zrušit", "try": "Vyzkoušet",
+        "search": "Hledat filtry", "all": "Vše", "tag_censor": "Cenzura", "tag_cyberpunk": "Cyberpunk",
+        "tag_fun": "Zábava", "tag_privacy": "Soukromí", "tag_mine": "Moje",
+        "add_filter": "Přidat filtr", "from_image": "Z obrázku (PNG)", "import_pkg": "Importovat .veil",
+        "export": "Exportovat", "duplicate": "Duplikovat", "delete": "Smazat",
+        "delete_q": "Smazat tenhle filtr?", "builtin": "Vestavěný",
+        "camera": "Kamera", "camera_help": "Kterou webkameru použít.", "resolution": "Rozlišení", "fps": "FPS",
+        "tracking": "Sledování", "quality": "Kvalita",
+        "quality_help": "Max = obličej + model těla každý snímek.\nNejlíp drží při otáčení hlavy.\nRychlá = méně CPU.",
+        "q_fast": "Rychlá", "q_balanced": "Vyvážená", "q_max": "Max stabilita",
+        "hold": "Držet po ztrátě", "hold_help": "Jak dlouho filtr zůstane, když kamera\nhlavu úplně ztratí (sekundy).",
+        "smoothing": "Vyhlazení", "smoothing_help": "Vlevo = okamžité, může se třást.\nVpravo = plynulé, nepatrné zpoždění.",
+        "debug": "Ukázat body sledování", "debug_help": "Vykreslí, co tracker vidí.\nJen v náhledu, nikdy ve výstupu.",
+        "output": "Výstup", "mirror_preview": "Zrcadlit náhled", "mirror_output": "Zrcadlit výstup",
+        "mirror_output_help": "Většinou vypnuto: ostatní tě mají\nvidět správně otočeného.",
+        "look": "Vzhled", "language": "Jazyk", "accent": "Barva",
+        "src_demo": "Ukázka", "src_face": "Obličej", "src_body": "Profil", "src_flow": "Pohyb", "src_hold": "Drží", "src_none": "Bez hlavy",
+        "loading_models": "Připravuji modely…", "opening_camera": "Otevírám kameru…",
+        "camera_ok": "Kamera připravena", "no_camera": "Bez kamery - ukázková hlava", "camera_lost": "Kamera odpojena",
+        "vcam_off": "Virtuální kamera vypnutá",
+        "vcam_fail": "Virtuální kamera selhala. Nainstaluj OBS Studio a zkus znovu.",
+        "models_fail": "Modely se nestáhly - zkontroluj internet", "tracker_fail": "Tracker selhal",
+        "p_glitch": "Glitch", "p_height": "Výška", "p_width": "Šířka", "p_offset_y": "Pozice",
+        "p_eyes": "Výřez očí", "p_color": "Barva", "p_strength": "Síla", "p_area": "Oblast",
+        "p_glow": "Záře", "p_size": "Velikost", "p_anchor": "Připnuto na", "p_wrap": "Obtočit kolem hlavy",
+        "face": "Obličej", "head": "Celá hlava", "eyes": "Oči", "forehead": "Čelo", "mouth": "Pusa", "chin": "Brada",
+        "added": "Přidáno", "saved": "Uloženo do knihovny", "imported": "Importováno", "exported": "Exportováno",
+        "move_up": "Nahoru", "move_down": "Dolů", "remove": "Odebrat", "toggle": "Zobrazit / skrýt",
+    },
+}
+
+_lang = "en"
+
+
+def set_lang(lang):
+    global _lang
+    _lang = lang if lang in T else "en"
+
+
+def tr(key):
+    return T.get(_lang, T["en"]).get(key, T["en"].get(key, key))

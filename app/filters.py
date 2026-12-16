@@ -1,0 +1,711 @@
+"""Filter engine: every filter is drawn in 3D head space, so it turns with the head.
+
+Filter types (filter.json "type"):
+  glitch_censor  blocky censor band across the eyes, eye cut-outs, glitch lines
+  pixelate       mosaic over face / whole head
+  blur           blur over face / whole head
+  noise          TV static over face / whole head
+  visor          glowing band over the eyes
+  image          your PNG pinned to the face (flat, or wrapped around the head)
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import time
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+from .tracker import MODEL, EYE_L_CONTOUR, EYE_R_CONTOUR, HeadState
+
+# Head surface (elliptic cylinder around the head, cm)
+HEAD_A = 8.4    # half width
+HEAD_B = 10.4   # half depth (front of the face)
+
+ANCHORS = {
+    "eyes": (0.0, -3.1, 0.0),
+    "face": (0.0, 0.5, 0.0),
+    "forehead": (0.0, -7.2, 0.0),
+    "mouth": (0.0, 3.8, 0.0),
+    "chin": (0.0, 7.0, 0.0),
+}
+
+# UI schema: (key, label_key, kind, min, max)
+TYPE_PARAMS = {
+    "glitch_censor": [
+        ("intensity", "p_glitch", "float", 0.0, 1.0),
+        ("height", "p_height", "float", 0.5, 2.0),
+        ("width", "p_width", "float", 0.5, 1.3),
+        ("offset_y", "p_offset_y", "float", -4.0, 4.0),
+        ("eyes", "p_eyes", "bool", 0, 1),
+        ("color", "p_color", "color", 0, 0),
+    ],
+    "pixelate": [
+        ("strength", "p_strength", "float", 0.0, 1.0),
+        ("area", "p_area", "choice:face,head", 0, 0),
+    ],
+    "blur": [
+        ("strength", "p_strength", "float", 0.0, 1.0),
+        ("area", "p_area", "choice:face,head", 0, 0),
+    ],
+    "noise": [
+        ("strength", "p_strength", "float", 0.0, 1.0),
+        ("area", "p_area", "choice:face,head", 0, 0),
+    ],
+    "visor": [
+        ("height", "p_height", "float", 0.5, 2.0),
+        ("glow", "p_glow", "float", 0.0, 1.0),
+        ("color", "p_color", "color", 0, 0),
+    ],
+    "image": [
+        ("size", "p_size", "float", 0.3, 2.5),
+        ("offset_y", "p_offset_y", "float", -8.0, 8.0),
+        ("anchor", "p_anchor", "choice:eyes,face,forehead,mouth,chin", 0, 0),
+        ("wrap", "p_wrap", "bool", 0, 1),
+    ],
+}
+
+DEFAULT_PARAMS = {
+    "glitch_censor": {"intensity": 0.55, "height": 1.0, "width": 1.0, "offset_y": 0.0, "eyes": True, "color": "#050505", "seed": 7},
+    "pixelate": {"strength": 0.6, "area": "face"},
+    "blur": {"strength": 0.7, "area": "face"},
+    "noise": {"strength": 0.8, "area": "face"},
+    "visor": {"height": 1.0, "glow": 0.7, "color": "#18f0ff"},
+    "image": {"size": 1.0, "offset_y": 0.0, "anchor": "eyes", "wrap": True},
+}
+
+
+def hex_to_bgr(h):
+    h = (h or "#000000").lstrip("#")
+    if len(h) != 6:
+        return (0, 0, 0)
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return (b, g, r)
+
+
+# ----------------------------------------------------------------------------
+# Filter definitions + library on disk
+# ----------------------------------------------------------------------------
+@dataclass
+class FilterDef:
+    id: str
+    name: str
+    type: str
+    path: str
+    author: str = ""
+    tags: list = field(default_factory=list)
+    params: dict = field(default_factory=dict)
+    image: str | None = None
+    builtin: bool = False
+    _img_cache: np.ndarray | None = None
+
+    def full_params(self):
+        p = dict(DEFAULT_PARAMS.get(self.type, {}))
+        p.update(self.params or {})
+        return p
+
+    def load_image(self):
+        if self._img_cache is None and self.image:
+            fp = os.path.join(self.path, self.image)
+            img = cv2.imread(fp, cv2.IMREAD_UNCHANGED)
+            if img is not None:
+                if img.ndim == 2:
+                    img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGRA)
+                elif img.shape[2] == 3:
+                    img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+                # keep memory sane
+                m = max(img.shape[:2])
+                if m > 1024:
+                    s = 1024 / m
+                    img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+            self._img_cache = img
+        return self._img_cache
+
+    def to_json(self):
+        d = {"id": self.id, "name": self.name, "type": self.type, "author": self.author,
+             "tags": self.tags, "params": self.params}
+        if self.image:
+            d["image"] = self.image
+        return d
+
+
+def load_filter_dir(path, builtin=False):
+    fp = os.path.join(path, "filter.json")
+    with open(fp, "r", encoding="utf-8") as f:
+        d = json.load(f)
+    if d.get("type") not in TYPE_PARAMS:
+        raise ValueError(f"Unknown filter type: {d.get('type')}")
+    return FilterDef(
+        id=d.get("id") or os.path.basename(path), name=d.get("name") or os.path.basename(path),
+        type=d["type"], path=path, author=d.get("author", ""), tags=list(d.get("tags", [])),
+        params=d.get("params", {}), image=d.get("image"), builtin=builtin,
+    )
+
+
+class Library:
+    def __init__(self, builtin_dir, user_dir):
+        self.builtin_dir = builtin_dir
+        self.user_dir = user_dir
+        os.makedirs(user_dir, exist_ok=True)
+        self.filters: list[FilterDef] = []
+        self.reload()
+
+    def reload(self):
+        out = []
+        for base, builtin in ((self.builtin_dir, True), (self.user_dir, False)):
+            if not os.path.isdir(base):
+                continue
+            for name in sorted(os.listdir(base)):
+                p = os.path.join(base, name)
+                if os.path.isfile(os.path.join(p, "filter.json")):
+                    try:
+                        out.append(load_filter_dir(p, builtin))
+                    except Exception as e:  # broken filter shouldn't kill the app
+                        print("Skipping filter", p, e)
+        self.filters = out
+
+    def get(self, fid):
+        for f in self.filters:
+            if f.id == fid:
+                return f
+        return None
+
+    def _new_dir(self, base_name):
+        safe = "".join(c for c in base_name if c.isalnum() or c in "-_ ").strip() or "filter"
+        d = os.path.join(self.user_dir, f"{safe}-{uuid.uuid4().hex[:6]}")
+        os.makedirs(d)
+        return d
+
+    def add_from_image(self, image_path, name=None):
+        name = name or os.path.splitext(os.path.basename(image_path))[0]
+        d = self._new_dir(name)
+        ext = os.path.splitext(image_path)[1].lower() or ".png"
+        shutil.copy(image_path, os.path.join(d, "overlay" + ext))
+        fdef = FilterDef(id="user-" + uuid.uuid4().hex[:8], name=name, type="image", path=d,
+                         author="You", tags=["mine"], params=dict(DEFAULT_PARAMS["image"]),
+                         image="overlay" + ext)
+        self.save(fdef)
+        self.reload()
+        return self.get(fdef.id)
+
+    def import_package(self, pkg_path):
+        """Import a .veil / .zip package (folder with filter.json inside)."""
+        d = self._new_dir(os.path.splitext(os.path.basename(pkg_path))[0])
+        with zipfile.ZipFile(pkg_path) as z:
+            for m in z.infolist():
+                target = os.path.normpath(os.path.join(d, m.filename))
+                if not target.startswith(os.path.normpath(d)):
+                    raise ValueError("Unsafe path in package")
+            z.extractall(d)
+        if not os.path.isfile(os.path.join(d, "filter.json")):
+            subs = [s for s in os.listdir(d) if os.path.isfile(os.path.join(d, s, "filter.json"))]
+            if len(subs) == 1:
+                inner = os.path.join(d, subs[0])
+                for item in os.listdir(inner):
+                    shutil.move(os.path.join(inner, item), d)
+                os.rmdir(inner)
+        f = load_filter_dir(d)
+        if self.get(f.id):
+            f.id = f.id + "-" + uuid.uuid4().hex[:4]
+        f.tags = list(set(f.tags) | {"mine"})
+        self.save(f)
+        self.reload()
+        return self.get(f.id)
+
+    def export_package(self, fdef, out_path):
+        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
+            for root, _, files in os.walk(fdef.path):
+                for fn in files:
+                    full = os.path.join(root, fn)
+                    z.write(full, os.path.relpath(full, fdef.path))
+
+    def duplicate(self, fdef, params):
+        d = self._new_dir(fdef.name)
+        if fdef.image:
+            shutil.copy(os.path.join(fdef.path, fdef.image), os.path.join(d, fdef.image))
+        nf = FilterDef(id="user-" + uuid.uuid4().hex[:8], name=fdef.name + " (mine)", type=fdef.type,
+                       path=d, author="You", tags=list(set(fdef.tags) | {"mine"}), params=dict(params),
+                       image=fdef.image)
+        self.save(nf)
+        self.reload()
+        return self.get(nf.id)
+
+    def save(self, fdef):
+        with open(os.path.join(fdef.path, "filter.json"), "w", encoding="utf-8") as f:
+            json.dump(fdef.to_json(), f, indent=2, ensure_ascii=False)
+
+    def delete(self, fdef):
+        if fdef.builtin:
+            return False
+        shutil.rmtree(fdef.path, ignore_errors=True)
+        self.reload()
+        return True
+
+
+@dataclass
+class Layer:
+    fdef: FilterDef
+    params: dict
+    opacity: float = 1.0
+    enabled: bool = True
+    uid: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+
+
+# ----------------------------------------------------------------------------
+# Geometry helpers
+# ----------------------------------------------------------------------------
+def surface_point(theta, y, a=HEAD_A, b=HEAD_B):
+    """Point on the head cylinder. theta=0 faces the camera when the head does."""
+    return np.array([a * math.sin(theta), y, -b * math.cos(theta)])
+
+
+def surface_normal(theta, a=HEAD_A, b=HEAD_B):
+    n = np.array([math.sin(theta) / a, 0.0, -math.cos(theta) / b])
+    return n / np.linalg.norm(n)
+
+
+def facing(st: HeadState, pts_head, normals_head):
+    """Cosine between surface normal and direction to the camera (>0 = visible)."""
+    pc = st.to_camera(pts_head)
+    nc = st.rotate(normals_head)
+    view = -pc / np.linalg.norm(pc, axis=1, keepdims=True)
+    return np.sum(nc * view, axis=1)
+
+
+def region_mask(st: HeadState, shape, area="face"):
+    """Filled mask of the face (or whole head) as seen from the camera."""
+    h, w = shape[:2]
+    if area == "head":
+        thetas = np.radians(np.arange(-180, 181, 12))
+        ys = np.linspace(-12.5, 10.5, 11)
+    else:
+        thetas = np.radians(np.arange(-80, 81, 10))
+        ys = np.linspace(-8.5, 9.0, 9)
+    pts = []
+    for y in ys:
+        k = math.sqrt(max(0.05, 1 - (y / 12.5) ** 2)) if area == "head" else math.sqrt(max(0.25, 1 - (y / 11.5) ** 2))
+        for th in thetas:
+            p = surface_point(th, y, HEAD_A * k, (HEAD_B - 0.5) * k)
+            pts.append(p)
+    pts = np.array(pts)
+    if area != "head":
+        n = np.array([surface_normal(th) for _ in ys for th in thetas])
+        vis = facing(st, pts, n) > -0.15
+        pts = pts[vis]
+    mask = np.zeros((h, w), np.uint8)
+    if len(pts) < 3:
+        return mask
+    p2 = st.project(pts)
+    p2 = p2[np.isfinite(p2).all(axis=1)]
+    if len(p2) < 3:
+        return mask
+    hull = cv2.convexHull(p2.astype(np.float32)).astype(np.int32)
+    cv2.fillConvexPoly(mask, hull, 255, lineType=cv2.LINE_AA)
+    return mask
+
+
+def roi_of(mask, pad=0):
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return None
+    h, w = mask.shape[:2]
+    return (max(0, xs.min() - pad), max(0, ys.min() - pad), min(w, xs.max() + 1 + pad), min(h, ys.max() + 1 + pad))
+
+
+def blend_mask(dst, src, mask, alpha):
+    """dst = dst*(1-a*m) + src*(a*m), only inside the mask's bounding box."""
+    r = roi_of(mask)
+    if r is None or alpha <= 0:
+        return
+    x0, y0, x1, y1 = r
+    m = (mask[y0:y1, x0:x1].astype(np.float32) * (alpha / 255.0))[..., None]
+    d = dst[y0:y1, x0:x1].astype(np.float32)
+    s = src[y0:y1, x0:x1].astype(np.float32) if src.shape[:2] == dst.shape[:2] else src.astype(np.float32)
+    dst[y0:y1, x0:x1] = (d * (1 - m) + s * m).astype(np.uint8)
+
+
+def blend_color(dst, color_bgr, mask, alpha, scanlines=False):
+    """Paint a flat colour through a mask (only touches the mask's bounding box)."""
+    r = roi_of(mask)
+    if r is None or alpha <= 0:
+        return
+    x0, y0, x1, y1 = r
+    m = (mask[y0:y1, x0:x1].astype(np.float32) * (alpha / 255.0))[..., None]
+    c = np.empty((y1 - y0, x1 - x0, 3), np.float32)
+    c[:] = color_bgr
+    if scanlines:
+        c[(3 - y0 % 3) % 3::3] += 14
+    d = dst[y0:y1, x0:x1].astype(np.float32)
+    dst[y0:y1, x0:x1] = np.clip(d * (1 - m) + c * m, 0, 255).astype(np.uint8)
+
+
+def eye_polys(st: HeadState, scale=1.35):
+    """Eye cut-out polygons in pixels (real eye contours when the face mesh is valid)."""
+    polys = []
+    if st.face_pts is not None:
+        for idx in (EYE_R_CONTOUR, EYE_L_CONTOUR):
+            p = st.face_pts[idx]
+            c = p.mean(axis=0)
+            p = c + (p - c) * np.array([scale * 1.08, scale * 1.6])
+            polys.append(p)
+        return polys
+    for key, side in (("eye_r", -1), ("eye_l", 1)):
+        ex, ey, ez = MODEL[key]
+        normal = np.array([0.35 * side, 0, -1.0])
+        normal /= np.linalg.norm(normal)
+        if facing(st, np.array([[ex, ey, ez]]), normal[None])[0] < 0.15:
+            continue
+        pts = []
+        for a in np.linspace(0, 2 * math.pi, 18, endpoint=False):
+            s = math.sin(a)
+            pts.append((ex + 1.7 * math.cos(a), ey + 0.75 * s * abs(s) ** 0.35, ez - 0.4))
+        polys.append(st.project(pts))
+    return polys
+
+
+# ----------------------------------------------------------------------------
+# Renderer
+# ----------------------------------------------------------------------------
+class Renderer:
+    def __init__(self):
+        self.t0 = time.monotonic()
+
+    def render(self, frame, st: HeadState, layers: list[Layer]):
+        out = frame.copy()
+        if not st.ok or st.alpha <= 0.01:
+            return out
+        t = time.monotonic() - self.t0
+        for L in layers:
+            if not L.enabled or L.opacity <= 0:
+                continue
+            a = float(L.opacity) * st.alpha
+            try:
+                fn = getattr(self, "_r_" + L.fdef.type)
+                fn(out, st, L.params, a, t, L)
+            except Exception as e:  # a bad custom filter must not freeze the camera
+                print("Filter error", L.fdef.name, e)
+        return out
+
+    # -------------------------------------------------------- glitch censor
+    def _censor_mask(self, st, shape, p, t):
+        h, w = shape[:2]
+        rng = np.random.default_rng(int(p.get("seed", 7)))
+        height = float(p.get("height", 1.0))
+        width = float(p.get("width", 1.0))
+        oy = float(p.get("offset_y", 0.0))
+        y_mid = -3.0 + oy
+        half = 2.6 * height
+        th_max = math.radians(100 * width)
+        ncol = 18
+        step_y = 1.2
+        thetas = np.linspace(-th_max, th_max, ncol + 1)
+        # stable irregular top/bottom edges (blocky like a broken censor bar)
+        tops = y_mid - half - step_y * rng.integers(0, 3, ncol) * (rng.random(ncol) < 0.45)
+        bots = y_mid + half + step_y * rng.integers(0, 3, ncol) * (rng.random(ncol) < 0.4)
+        # a few tall "towers" on top
+        for _ in range(2):
+            c = int(rng.integers(ncol // 4, ncol - ncol // 4))
+            wcol = int(rng.integers(2, 4))
+            tops[c:c + wcol] -= step_y * rng.integers(1, 3)
+        # glitch: occasionally a column jumps for a moment
+        inten = float(p.get("intensity", 0.5))
+        tick = int(t * (6 + 18 * inten))
+        g = np.random.default_rng(tick)
+        if inten > 0:
+            jump = g.random(ncol) < 0.12 * inten
+            tops = tops - jump * step_y * g.integers(1, 3, ncol)
+            jump2 = g.random(ncol) < 0.10 * inten
+            bots = bots + jump2 * step_y * g.integers(1, 2, ncol)
+
+        mask = np.zeros((h, w), np.uint8)
+        mids = (thetas[:-1] + thetas[1:]) / 2
+        pts = np.array([surface_point(m, y_mid) for m in mids])
+        nrm = np.array([surface_normal(m) for m in mids])
+        vis = facing(st, pts, nrm)
+        for i in range(ncol):
+            if vis[i] < -0.05:
+                continue
+            a0, a1 = thetas[i], thetas[i + 1]
+            quad = [surface_point(a0, tops[i]), surface_point(a1, tops[i]),
+                    surface_point(a1, bots[i]), surface_point(a0, bots[i])]
+            q2 = st.project(quad)
+            if not np.isfinite(q2).all():
+                continue
+            # slight overlap avoids hairline gaps between blocks
+            c = q2.mean(axis=0)
+            q2 = c + (q2 - c) * 1.04
+            cv2.fillConvexPoly(mask, np.round(q2).astype(np.int32), 255, lineType=cv2.LINE_8)
+        if p.get("eyes", True):
+            for poly in eye_polys(st):
+                cv2.fillPoly(mask, [np.round(poly).astype(np.int32)], 0, lineType=cv2.LINE_AA)
+        return mask
+
+    def _r_glitch_censor(self, out, st, p, a, t, L):
+        mask = self._censor_mask(st, out.shape, p, t)
+        r = roi_of(mask, pad=4)
+        if r is None:
+            return
+        # flat colour with faint CRT scanlines
+        blend_color(out, hex_to_bgr(p.get("color", "#050505")), mask, a, scanlines=True)
+        inten = float(p.get("intensity", 0.5))
+        if inten <= 0:
+            return
+        x0, y0, x1, y1 = r
+        bw, bh = x1 - x0, y1 - y0
+        g = np.random.default_rng(int(t * (8 + 20 * inten)) + 991)
+        n = int(1 + 5 * inten)
+        ext = int(bw * 0.15)
+        X0, X1 = max(0, x0 - ext), min(out.shape[1], x1 + ext)
+        for _ in range(n):
+            if g.random() > 0.35 + 0.6 * inten:
+                continue
+            sh = int(g.integers(2, max(3, int(bh * 0.12))))
+            sy = int(g.integers(y0, max(y0 + 1, y1 - sh)))
+            dx = int(g.integers(-1, 2) * g.integers(3, max(4, int(bw * 0.08 * inten) + 4)))
+            if dx == 0:
+                continue
+            strip = out[sy:sy + sh, X0:X1]
+            strip[:] = np.roll(strip, dx, axis=1)
+            # colour fringe on the moved strip
+            strip[..., 2] = np.roll(strip[..., 2], int(np.sign(dx) * 2), axis=1)
+
+    # -------------------------------------------------------- region filters
+    def _r_pixelate(self, out, st, p, a, t, L):
+        mask = region_mask(st, out.shape, p.get("area", "face"))
+        r = roi_of(mask, pad=2)
+        if r is None:
+            return
+        x0, y0, x1, y1 = r
+        roi = out[y0:y1, x0:x1]
+        s = float(p.get("strength", 0.6))
+        cells = int(max(3, 26 - 22 * s))
+        small = cv2.resize(roi, (cells, max(2, int(cells * roi.shape[0] / max(1, roi.shape[1])))), interpolation=cv2.INTER_AREA)
+        pix = cv2.resize(small, (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_NEAREST)
+        full = out.copy()
+        full[y0:y1, x0:x1] = pix
+        blend_mask(out, full, mask, a)
+
+    def _r_blur(self, out, st, p, a, t, L):
+        mask = region_mask(st, out.shape, p.get("area", "face"))
+        r = roi_of(mask, pad=2)
+        if r is None:
+            return
+        x0, y0, x1, y1 = r
+        roi = out[y0:y1, x0:x1]
+        s = float(p.get("strength", 0.7))
+        # blur at quarter size = cheap and strong
+        q = cv2.resize(roi, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+        k = int(3 + 28 * s) | 1
+        q = cv2.GaussianBlur(q, (k, k), 0)
+        bl = cv2.resize(q, (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_LINEAR)
+        full = out.copy()
+        full[y0:y1, x0:x1] = bl
+        m = cv2.GaussianBlur(mask, (9, 9), 0)
+        blend_mask(out, full, m, a)
+
+    def _r_noise(self, out, st, p, a, t, L):
+        mask = region_mask(st, out.shape, p.get("area", "face"))
+        r = roi_of(mask, pad=2)
+        if r is None:
+            return
+        x0, y0, x1, y1 = r
+        hh, ww = y1 - y0, x1 - x0
+        g = np.random.default_rng(int(t * 30))
+        n = g.integers(0, 255, (max(1, hh // 3), max(1, ww // 3)), dtype=np.uint8)
+        n = cv2.resize(n, (ww, hh), interpolation=cv2.INTER_NEAREST)
+        noise = cv2.cvtColor(n, cv2.COLOR_GRAY2BGR)
+        full = out.copy()
+        full[y0:y1, x0:x1] = noise
+        blend_mask(out, full, mask, a * float(p.get("strength", 0.8)))
+
+    # -------------------------------------------------------- visor
+    def _r_visor(self, out, st, p, a, t, L):
+        hgt = float(p.get("height", 1.0))
+        y0, y1 = -3.1 - 1.3 * hgt, -3.1 + 1.0 * hgt
+        th = np.radians(np.linspace(-95, 95, 21))
+        mask = np.zeros(out.shape[:2], np.uint8)
+        for i in range(len(th) - 1):
+            m = (th[i] + th[i + 1]) / 2
+            if facing(st, surface_point(m, -3)[None], surface_normal(m)[None])[0] < -0.05:
+                continue
+            q = st.project([surface_point(th[i], y0), surface_point(th[i + 1], y0),
+                            surface_point(th[i + 1], y1), surface_point(th[i], y1)])
+            cv2.fillConvexPoly(mask, np.round(q).astype(np.int32), 255, lineType=cv2.LINE_AA)
+        if roi_of(mask) is None:
+            return
+        col = hex_to_bgr(p.get("color", "#18f0ff"))
+        blend_color(out, tuple(c * 0.35 for c in col), mask, a * 0.92)
+        glow = float(p.get("glow", 0.7))
+        if glow > 0:
+            gx0, gy0, gx1, gy1 = roi_of(mask, pad=24)
+            sub = mask[gy0:gy1, gx0:gx1]
+            edge = cv2.morphologyEx(sub, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+            small = cv2.resize(edge, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+            small = cv2.GaussianBlur(small, (0, 0), 2.5)
+            g = cv2.resize(small, (sub.shape[1], sub.shape[0]))
+            g = cv2.add(g, edge)
+            glow_m = np.zeros_like(mask)
+            glow_m[gy0:gy1, gx0:gx1] = np.clip(g.astype(np.float32) * (1.5 * glow), 0, 255).astype(np.uint8)
+            blend_color(out, col, glow_m, a)
+        # scan line moving across the visor
+        r = roi_of(mask)
+        x0, yy0, x1, yy1 = r
+        sx = int(x0 + (x1 - x0) * ((t * 0.6) % 1.0))
+        line = np.zeros_like(mask)
+        cv2.line(line, (sx, yy0), (sx, yy1), 255, max(2, (x1 - x0) // 40))
+        line = cv2.bitwise_and(line, mask)
+        blend_color(out, col, line, a * 0.8)
+
+    # -------------------------------------------------------- image
+    def _r_image(self, out, st, p, a, t, L):
+        img = L.fdef.load_image()
+        if img is None:
+            return
+        ih, iw = img.shape[:2]
+        size = float(p.get("size", 1.0))
+        width_cm = 17.0 * size
+        height_cm = width_cm * ih / iw
+        ax, ay, _ = ANCHORS.get(p.get("anchor", "eyes"), ANCHORS["eyes"])
+        cy = ay + float(p.get("offset_y", 0.0))
+        y_top, y_bot = cy - height_cm / 2, cy + height_cm / 2
+        if p.get("wrap", True):
+            # wrap the picture around the head surface in vertical strips
+            th_half = min(math.radians(170), (width_cm / 2) / ((HEAD_A + HEAD_B) / 2))
+            n = 14
+            ths = np.linspace(-th_half, th_half, n + 1)
+            for i in range(n):
+                m = (ths[i] + ths[i + 1]) / 2
+                f = facing(st, surface_point(m, cy)[None], surface_normal(m)[None])[0]
+                if f < -0.02:
+                    continue
+                sx0 = int(iw * i / n)
+                sx1 = int(iw * (i + 1) / n)
+                if sx1 <= sx0:
+                    continue
+                dst = st.project([surface_point(ths[i], y_top), surface_point(ths[i + 1], y_top),
+                                  surface_point(ths[i + 1], y_bot), surface_point(ths[i], y_bot)])
+                self._warp_patch(out, img[:, sx0:sx1], dst, a * min(1.0, f * 4 + 0.2))
+        else:
+            z = -HEAD_B - 0.3
+            corners = [(ax - width_cm / 2, y_top, z), (ax + width_cm / 2, y_top, z),
+                       (ax + width_cm / 2, y_bot, z), (ax - width_cm / 2, y_bot, z)]
+            f = facing(st, np.array([[ax, cy, z]]), np.array([[0, 0, -1.0]]))[0]
+            if f <= 0.05:
+                return
+            self._warp_patch(out, img, st.project(corners), a * min(1.0, f * 3))
+
+    @staticmethod
+    def _warp_patch(out, src_bgra, dst_quad, alpha):
+        if alpha <= 0.01 or not np.isfinite(dst_quad).all():
+            return
+        h, w = out.shape[:2]
+        x0, y0 = np.floor(dst_quad.min(axis=0)).astype(int)
+        x1, y1 = np.ceil(dst_quad.max(axis=0)).astype(int) + 1
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(w, x1), min(h, y1)
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return
+        sh, sw = src_bgra.shape[:2]
+        src = np.float32([[0, 0], [sw, 0], [sw, sh], [0, sh]])
+        dst = np.float32(dst_quad - [x0, y0])
+        H = cv2.getPerspectiveTransform(src, dst)
+        warped = cv2.warpPerspective(src_bgra, H, (x1 - x0, y1 - y0), flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+        am = (warped[..., 3:4].astype(np.float32) / 255.0) * alpha
+        roi = out[y0:y1, x0:x1].astype(np.float32)
+        out[y0:y1, x0:x1] = (roi * (1 - am) + warped[..., :3].astype(np.float32) * am).astype(np.uint8)
+
+
+# ----------------------------------------------------------------------------
+# Debug overlay + dummy head (thumbnails / demo without a camera)
+# ----------------------------------------------------------------------------
+def draw_debug(img, st: HeadState):
+    if not st.ok:
+        return
+    col = {"face": (90, 230, 120), "body": (60, 190, 255), "flow": (255, 180, 60), "hold": (160, 160, 160)}.get(st.source, (200, 200, 200))
+    o = st.project([(0, 0, 0), (6, 0, 0), (0, -6, 0), (0, 0, -12)])
+    o = np.round(o).astype(int)
+    cv2.line(img, tuple(o[0]), tuple(o[1]), (60, 60, 255), 2, cv2.LINE_AA)
+    cv2.line(img, tuple(o[0]), tuple(o[2]), (60, 255, 60), 2, cv2.LINE_AA)
+    cv2.line(img, tuple(o[0]), tuple(o[3]), (255, 120, 60), 2, cv2.LINE_AA)
+    if st.keypoints:
+        for k, v in st.keypoints.items():
+            cv2.circle(img, (int(v[0]), int(v[1])), 4, col, -1, cv2.LINE_AA)
+    ring = st.project([surface_point(th, -3) for th in np.radians(np.arange(-180, 181, 10))])
+    cv2.polylines(img, [np.round(ring).astype(np.int32)], False, col, 1, cv2.LINE_AA)
+
+
+def dummy_state(w, h, yaw=20.0, pitch=-5.0, roll=0.0, dist=55.0):
+    from .tracker import camera_matrix
+    K = camera_matrix(w, h)
+    Rx = cv2.Rodrigues(np.array([[math.radians(pitch)], [0.0], [0.0]]))[0]
+    Ry = cv2.Rodrigues(np.array([[0.0], [math.radians(yaw)], [0.0]]))[0]
+    Rz = cv2.Rodrigues(np.array([[0.0], [0.0], [math.radians(roll)]]))[0]
+    R = Rz @ Ry @ Rx
+    st = HeadState(ok=True, rvec=cv2.Rodrigues(R)[0].reshape(3), tvec=np.array([0.0, 2.0, dist]),
+                   K=K, source="face", alpha=1.0)
+    return st
+
+
+def draw_dummy_head(w, h, st: HeadState, bg=(34, 30, 38)):
+    img = np.zeros((h, w, 3), np.uint8)
+    img[:] = bg
+    # soft vignette
+    yy, xx = np.mgrid[0:h, 0:w]
+    v = 1 - 0.35 * (((xx - w / 2) / w) ** 2 + ((yy - h / 2) / h) ** 2) * 2
+    img = (img * v[..., None]).astype(np.uint8)
+    # shoulders
+    sh = st.project([(-22, 24, 2), (22, 24, 2), (26, 40, 2), (-26, 40, 2)])
+    cv2.fillConvexPoly(img, np.round(sh).astype(np.int32), (70, 62, 78), cv2.LINE_AA)
+    neck = st.project([(-4.5, 6, -1), (4.5, 6, -1), (5, 20, 0), (-5, 20, 0)])
+    cv2.fillConvexPoly(img, np.round(neck).astype(np.int32), (120, 140, 175), cv2.LINE_AA)
+    # head silhouette
+    pts = []
+    for y in np.linspace(-12.5, 10.5, 16):
+        k = math.sqrt(max(0.03, 1 - (y / 12.6) ** 2))
+        for th in np.radians(np.arange(-180, 181, 12)):
+            pts.append(surface_point(th, y, 7.8 * k, 9.6 * k))
+    p2 = st.project(pts)
+    hull = cv2.convexHull(p2.astype(np.float32)).astype(np.int32)
+    cv2.fillConvexPoly(img, hull, (140, 165, 205), cv2.LINE_AA)
+    # hair cap
+    hp = []
+    for y in np.linspace(-12.5, -5.5, 8):
+        k = math.sqrt(max(0.03, 1 - (y / 12.6) ** 2))
+        for th in np.radians(np.arange(-180, 181, 12)):
+            hp.append(surface_point(th, y, 8.1 * k, 9.9 * k))
+    hp2 = st.project(hp)
+    cv2.fillConvexPoly(img, cv2.convexHull(hp2.astype(np.float32)).astype(np.int32), (60, 48, 40), cv2.LINE_AA)
+    # face features (only if facing camera)
+    feats = {"eye_r": (-1, (40, 40, 40)), "eye_l": (1, (40, 40, 40))}
+    for key, (side, col) in feats.items():
+        ex, ey, ez = MODEL[key]
+        if facing(st, np.array([[ex, ey, ez]]), np.array([[0.35 * side, 0, -1.0]]))[0] > 0.1:
+            poly = st.project([(ex + 1.4 * math.cos(a), ey + 0.6 * math.sin(a), ez - 0.3) for a in np.linspace(0, 6.28, 16)])
+            cv2.fillPoly(img, [np.round(poly).astype(np.int32)], (245, 245, 245), cv2.LINE_AA)
+            iris = st.project([(ex + 0.55 * math.cos(a), ey + 0.55 * math.sin(a), ez - 0.4) for a in np.linspace(0, 6.28, 12)])
+            cv2.fillPoly(img, [np.round(iris).astype(np.int32)], (60, 90, 150), cv2.LINE_AA)
+    mo = st.project([(-2.2, 3.8, -8.6), (0, 4.4, -8.9), (2.2, 3.8, -8.6)])
+    if facing(st, np.array([[0, 4, -8.6]]), np.array([[0, 0, -1.0]]))[0] > 0.1:
+        cv2.polylines(img, [np.round(mo).astype(np.int32)], False, (70, 80, 150), 2, cv2.LINE_AA)
+    ears = {"ear_r": -1, "ear_l": 1}
+    for key, side in ears.items():
+        ex, ey, ez = MODEL[key]
+        if facing(st, np.array([[ex, ey, ez]]), np.array([[side, 0, 0.0]]))[0] > 0.0:
+            poly = st.project([(ex + 0.3 * side, ey + 2.4 * math.sin(a), ez + 1.3 * math.cos(a)) for a in np.linspace(0, 6.28, 14)])
+            cv2.fillPoly(img, [np.round(poly).astype(np.int32)], (120, 145, 190), cv2.LINE_AA)
+    return img
+
+
+def make_thumbnail(renderer: Renderer, fdef: FilterDef, size=(320, 240), yaw=22.0):
+    w, h = size
+    st = dummy_state(w, h, yaw=yaw, dist=48.0)
+    base = draw_dummy_head(w, h, st)
+    layer = Layer(fdef=fdef, params=fdef.full_params())
+    return renderer.render(base, st, [layer])

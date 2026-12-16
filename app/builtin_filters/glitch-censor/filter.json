@@ -1,0 +1,14 @@
+{
+  "id": "glitch-censor",
+  "name": "Glitch Censor",
+  "type": "glitch_censor",
+  "author": "Veil",
+  "tags": [
+    "censor",
+    "cyberpunk"
+  ],
+  "params": {
+    "intensity": 0.55,
+    "color": "#050505"
+  }
+}

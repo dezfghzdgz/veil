@@ -1,0 +1,907 @@
+"""Veil desktop UI (PySide6)."""
+from __future__ import annotations
+
+import os
+
+import cv2
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
+    QStackedWidget, QToolButton, QToolTip, QVBoxLayout, QWidget,
+)
+
+from . import core
+from .engine import Engine, list_cameras
+from .filters import TYPE_PARAMS, Layer, Library, Renderer, make_thumbnail
+from .i18n import set_lang, tr
+from .icons import icon
+
+
+def qss(accent):
+    return f"""
+* {{ font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif; font-size: 13px; color: #ececf1; }}
+QMainWindow, #root {{ background: #0c0c11; }}
+#sidebar {{ background: #111118; border-right: 1px solid #1f1f29; }}
+#logo {{ font-size: 20px; font-weight: 700; letter-spacing: 1px; }}
+#navbtn {{ border: none; text-align: left; padding: 10px 14px; border-radius: 10px; background: transparent; color: #a3a3b2; font-weight: 600; }}
+#navbtn:hover {{ background: #1a1a24; color: #ececf1; }}
+#navbtn:checked {{ background: #1e1e2b; color: #ffffff; }}
+#card {{ background: #15151d; border: 1px solid #22222d; border-radius: 16px; }}
+#preview {{ background: #08080b; border-radius: 14px; }}
+#h1 {{ font-size: 22px; font-weight: 700; }}
+#h2 {{ font-size: 14px; font-weight: 700; color: #ffffff; }}
+#muted {{ color: #8d8d9c; }}
+#chip {{ background: #1c1c26; border-radius: 11px; padding: 4px 10px; color: #c9c9d4; font-weight: 600; }}
+#chipOn {{ background: {accent}; border-radius: 11px; padding: 4px 10px; color: white; font-weight: 600; }}
+QPushButton {{ background: #1f1f2a; border: 1px solid #2a2a37; border-radius: 10px; padding: 8px 14px; font-weight: 600; }}
+QPushButton:hover {{ background: #262633; }}
+QPushButton#primary {{ background: {accent}; border: none; color: white; }}
+QPushButton#primary:hover {{ background: {QColor(accent).lighter(115).name()}; }}
+QPushButton#tag {{ border-radius: 14px; padding: 5px 12px; background: #17171f; }}
+QPushButton#tag:checked {{ background: {accent}; border-color: {accent}; color: white; }}
+QToolButton {{ background: transparent; border: none; border-radius: 8px; padding: 4px; }}
+QToolButton:hover {{ background: #24242f; }}
+QToolButton#help {{ color: #7c7c8c; font-weight: 700; border: 1px solid #33333f; border-radius: 9px; min-width: 16px; max-width: 16px; min-height: 16px; max-height: 16px; padding: 0; font-size: 11px; }}
+QLineEdit, QComboBox {{ background: #17171f; border: 1px solid #2a2a37; border-radius: 10px; padding: 7px 10px; }}
+QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox QAbstractItemView {{ background: #17171f; border: 1px solid #2a2a37; selection-background-color: {accent}; }}
+QSlider::groove:horizontal {{ height: 4px; background: #2a2a37; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: white; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+QCheckBox::indicator {{ width: 34px; height: 18px; border-radius: 9px; background: #2a2a37; }}
+QCheckBox::indicator:checked {{ background: {accent}; }}
+QScrollArea {{ border: none; background: transparent; }}
+#scrollhost {{ background: transparent; }}
+QToolButton::menu-indicator {{ image: none; width: 0; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; }}
+QScrollBar::handle:vertical {{ background: #2a2a37; border-radius: 4px; min-height: 30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+#layerRow {{ background: #1a1a23; border-radius: 12px; border: 1px solid transparent; }}
+#layerRowSel {{ background: #1f1f2c; border-radius: 12px; border: 1px solid {accent}; }}
+#banner {{ background: {accent}; border-radius: 12px; }}
+#toast {{ background: #23232f; border: 1px solid #33333f; border-radius: 12px; padding: 10px 16px; font-weight: 600; }}
+QMenu {{ background: #17171f; border: 1px solid #2a2a37; border-radius: 10px; padding: 6px; }}
+QMenu::item {{ padding: 7px 18px; border-radius: 6px; }}
+QMenu::item:selected {{ background: #262633; }}
+QProgressBar {{ background: #1c1c26; border: none; border-radius: 3px; height: 6px; }}
+QProgressBar::chunk {{ background: {accent}; border-radius: 3px; }}
+QToolTip {{ background: #1f1f2a; color: #ececf1; border: 1px solid #33333f; border-radius: 8px; padding: 8px; }}
+"""
+
+
+def help_dot(text):
+    b = QToolButton()
+    b.setObjectName("help")
+    b.setText("?")
+    b.setToolTip(text)
+    b.clicked.connect(lambda: QToolTip.showText(b.mapToGlobal(QPoint(0, 18)), text, b))
+    return b
+
+
+def tool(name, tip, cb, size=18):
+    b = QToolButton()
+    b.setIcon(icon(name, size=size))
+    b.setIconSize(QSize(size, size))
+    b.setToolTip(tip)
+    b.clicked.connect(cb)
+    return b
+
+
+def label(text, obj=None):
+    l = QLabel(text)
+    if obj:
+        l.setObjectName(obj)
+    return l
+
+
+def cv_to_pixmap(img):
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    q = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
+    return QPixmap.fromImage(q)
+
+
+class Preview(QLabel):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("preview")
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumSize(480, 270)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._img = None
+
+    def set_image(self, img: QImage):
+        self._img = img
+        self._redraw()
+
+    def resizeEvent(self, e):
+        self._redraw()
+        super().resizeEvent(e)
+
+    def _redraw(self):
+        if self._img is None:
+            return
+        pm = QPixmap.fromImage(self._img).scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.setPixmap(pm)
+
+
+# ---------------------------------------------------------------------------
+class ParamEditor(QWidget):
+    changed = Signal()
+
+    def __init__(self, layer: Layer, on_save):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        self.layer = layer
+        head = QHBoxLayout()
+        head.addWidget(label(layer.fdef.name, "h2"))
+        head.addStretch()
+        save = QPushButton(tr("save_mine"))
+        save.setIcon(icon("save", size=16))
+        save.clicked.connect(lambda: on_save(layer))
+        head.addWidget(save)
+        lay.addLayout(head)
+        lay.addLayout(self._slider_row(tr("opacity"), 0, 1, layer.opacity, lambda v: setattr(layer, "opacity", v)))
+        for key, lk, kind, lo, hi in TYPE_PARAMS.get(layer.fdef.type, []):
+            val = layer.params.get(key)
+            if kind == "float":
+                lay.addLayout(self._slider_row(tr(lk), lo, hi, float(val), self._setter(key)))
+            elif kind == "bool":
+                row = QHBoxLayout()
+                row.addWidget(label(tr(lk)))
+                row.addStretch()
+                cb = QCheckBox()
+                cb.setChecked(bool(val))
+                cb.toggled.connect(self._setter(key))
+                row.addWidget(cb)
+                lay.addLayout(row)
+            elif kind == "color":
+                row = QHBoxLayout()
+                row.addWidget(label(tr(lk)))
+                row.addStretch()
+                btn = QPushButton()
+                btn.setFixedSize(46, 26)
+                btn.setStyleSheet(f"background:{val}; border-radius:8px; border:1px solid #444;")
+
+                def pick(_=False, b=btn, k=key):
+                    c = QColorDialog.getColor(QColor(self.layer.params.get(k, "#000000")), self)
+                    if c.isValid():
+                        self.layer.params[k] = c.name()
+                        b.setStyleSheet(f"background:{c.name()}; border-radius:8px; border:1px solid #444;")
+                btn.clicked.connect(pick)
+                row.addWidget(btn)
+                lay.addLayout(row)
+            elif kind.startswith("choice:"):
+                opts = kind.split(":", 1)[1].split(",")
+                row = QHBoxLayout()
+                row.addWidget(label(tr(lk)))
+                row.addStretch()
+                cbx = QComboBox()
+                for o in opts:
+                    cbx.addItem(tr(o), o)
+                if val in opts:
+                    cbx.setCurrentIndex(opts.index(val))
+                cbx.currentIndexChanged.connect(lambda i, c=cbx, k=key: self.layer.params.__setitem__(k, c.itemData(i)))
+                row.addWidget(cbx)
+                lay.addLayout(row)
+
+    def _setter(self, key):
+        def f(v):
+            self.layer.params[key] = v
+            self.changed.emit()
+        return f
+
+    def _slider_row(self, text, lo, hi, val, cb):
+        row = QHBoxLayout()
+        l = label(text)
+        l.setFixedWidth(110)
+        row.addWidget(l)
+        s = QSlider(Qt.Horizontal)
+        s.setRange(0, 1000)
+        s.setValue(int((val - lo) / (hi - lo) * 1000) if hi > lo else 0)
+        s.valueChanged.connect(lambda x: cb(lo + (hi - lo) * x / 1000))
+        row.addWidget(s)
+        return row
+
+
+# ---------------------------------------------------------------------------
+class LivePage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        root = QHBoxLayout(self)
+        root.setContentsMargins(22, 22, 22, 22)
+        root.setSpacing(18)
+
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        self.banner = QFrame()
+        self.banner.setObjectName("banner")
+        bl = QHBoxLayout(self.banner)
+        bl.setContentsMargins(14, 8, 8, 8)
+        self.banner_text = label("")
+        self.banner_text.setStyleSheet("font-weight:700; color:white;")
+        bl.addWidget(self.banner_text)
+        bl.addStretch()
+        b_add = QPushButton(tr("add"))
+        b_add.clicked.connect(win.keep_trying)
+        b_cancel = QPushButton(tr("cancel"))
+        b_cancel.clicked.connect(win.stop_trying)
+        bl.addWidget(b_add)
+        bl.addWidget(b_cancel)
+        self.banner.hide()
+        left.addWidget(self.banner)
+
+        self.preview = Preview()
+        left.addWidget(self.preview, 1)
+
+        chips = QHBoxLayout()
+        chips.setSpacing(8)
+        self.chip_src = label("", "chip")
+        self.chip_fps = label("", "chip")
+        self.chip_ms = label("", "chip")
+        self.chip_vcam = label("", "chip")
+        for c in (self.chip_src, self.chip_fps, self.chip_ms):
+            chips.addWidget(c)
+        chips.addStretch()
+        chips.addWidget(self.chip_vcam)
+        left.addLayout(chips)
+        self.status_line = label("", "muted")
+        left.addWidget(self.status_line)
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(6)
+        self.progress.hide()
+        left.addWidget(self.progress)
+        root.addLayout(left, 1)
+
+        # right panel
+        panel = QFrame()
+        panel.setObjectName("card")
+        panel.setFixedWidth(360)
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(16, 16, 16, 16)
+        pl.setSpacing(10)
+        h = QHBoxLayout()
+        h.addWidget(label(tr("layers"), "h2"))
+        h.addWidget(help_dot(tr("layers_help")))
+        h.addStretch()
+        h.addWidget(tool("plus", tr("open_library"), lambda: win.go(1)))
+        pl.addLayout(h)
+        self.layer_box = QVBoxLayout()
+        self.layer_box.setSpacing(6)
+        pl.addLayout(self.layer_box)
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet("background:#24242f;")
+        pl.addWidget(sep)
+        self.editor_host = QVBoxLayout()
+        pl.addLayout(self.editor_host)
+        pl.addStretch()
+        root.addWidget(panel)
+        self.selected_uid = None
+        self.refresh_layers()
+
+    def refresh_layers(self):
+        while self.layer_box.count():
+            it = self.layer_box.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        layers = self.win.layers
+        if not layers:
+            empty = QVBoxLayout()
+            w = QWidget()
+            w.setLayout(empty)
+            empty.addWidget(label(tr("no_layers"), "muted"), 0, Qt.AlignHCenter)
+            b = QPushButton(tr("open_library"))
+            b.setObjectName("primary")
+            b.clicked.connect(lambda: self.win.go(1))
+            empty.addWidget(b, 0, Qt.AlignHCenter)
+            self.layer_box.addWidget(w)
+        for i, L in enumerate(reversed(layers)):
+            idx = len(layers) - 1 - i
+            row = QFrame()
+            row.setObjectName("layerRowSel" if L.uid == self.selected_uid else "layerRow")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(6, 4, 4, 4)
+            rl.setSpacing(2)
+            rl.addWidget(tool("eye" if L.enabled else "eye_off", tr("toggle"), lambda _=0, L=L: self._toggle(L), 16))
+            name = QPushButton(L.fdef.name)
+            name.setStyleSheet("background:transparent;border:none;text-align:left;padding:4px;")
+            name.clicked.connect(lambda _=0, L=L: self.select(L.uid))
+            rl.addWidget(name, 1)
+            rl.addWidget(tool("up", tr("move_up"), lambda _=0, j=idx: self.win.move_layer(j, +1), 16))
+            rl.addWidget(tool("down", tr("move_down"), lambda _=0, j=idx: self.win.move_layer(j, -1), 16))
+            rl.addWidget(tool("x", tr("remove"), lambda _=0, L=L: self.win.remove_layer(L), 16))
+            self.layer_box.addWidget(row)
+        if self.selected_uid not in [L.uid for L in layers] and self.win.trying is None:
+            self.selected_uid = layers[-1].uid if layers else None
+        self._show_editor()
+
+    def select(self, uid):
+        self.selected_uid = uid
+        self.refresh_layers()
+
+    def _toggle(self, L):
+        L.enabled = not L.enabled
+        self.win.persist_layers()
+        self.refresh_layers()
+
+    def _show_editor(self):
+        while self.editor_host.count():
+            it = self.editor_host.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        L = next((x for x in self.win.layers if x.uid == self.selected_uid), None)
+        if L is None and self.win.trying is not None:
+            L = self.win.trying
+        if L is None:
+            return
+        ed = ParamEditor(L, self.win.save_layer_as_filter)
+        ed.changed.connect(self.win.persist_layers_later)
+        self.editor_host.addWidget(ed)
+
+    def set_trying(self, L):
+        if L is None:
+            self.banner.hide()
+        else:
+            self.banner_text.setText(f"{tr('trying')}: {L.fdef.name}")
+            self.banner.show()
+        self._show_editor()
+
+    def on_stats(self, s):
+        src = "demo" if s.get("demo") else s.get("source", "none")
+        dot = {"demo": "#c084fc", "face": "#4ade80", "body": "#38bdf8", "flow": "#fbbf24", "hold": "#a1a1aa"}.get(src, "#ef4444")
+        self.chip_src.setText(f"<span style='color:{dot}'>●</span> {tr('src_' + src)}")
+        self.chip_fps.setText(f"{s.get('fps', 0):.0f} fps")
+        self.chip_ms.setText(f"{s.get('ms', 0):.0f} ms")
+        self.chip_vcam.setObjectName("chipOn" if s.get("vcam") else "chip")
+        self.chip_vcam.setText(("● " if s.get("vcam") else "○ ") + tr("vcam"))
+        self.chip_vcam.style().unpolish(self.chip_vcam)
+        self.chip_vcam.style().polish(self.chip_vcam)
+
+
+# ---------------------------------------------------------------------------
+class FilterCard(QFrame):
+    def __init__(self, win, fdef, thumb):
+        super().__init__()
+        self.setObjectName("card")
+        self.setFixedWidth(250)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(8, 8, 8, 10)
+        v.setSpacing(6)
+        img = QLabel()
+        img.setPixmap(thumb)
+        img.setStyleSheet("border-radius:10px;")
+        v.addWidget(img)
+        row = QHBoxLayout()
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        col.addWidget(label(fdef.name, "h2"))
+        col.addWidget(label(tr("builtin") if fdef.builtin else (fdef.author or tr("tag_mine")), "muted"))
+        row.addLayout(col, 1)
+        row.addWidget(tool("play", tr("try"), lambda: win.try_filter(fdef), 16))
+        add = QToolButton()
+        add.setIcon(icon("plus", "#ffffff", 16))
+        add.setToolTip(tr("add"))
+        add.setStyleSheet(f"background:{win.settings['accent']}; border-radius:9px; padding:6px;")
+        add.clicked.connect(lambda: win.add_layer(fdef))
+        row.addWidget(add)
+        more = QToolButton()
+        more.setIcon(icon("more", size=16))
+        more.setPopupMode(QToolButton.InstantPopup)
+        m = QMenu(more)
+        m.addAction(icon("package", size=16), tr("export"), lambda: win.export_filter(fdef))
+        if not fdef.builtin:
+            m.addAction(icon("trash", size=16), tr("delete"), lambda: win.delete_filter(fdef))
+        more.setMenu(m)
+        row.addWidget(more)
+        v.addLayout(row)
+
+
+class LibraryPage(QWidget):
+    TAGS = ["all", "censor", "cyberpunk", "fun", "privacy", "mine"]
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.thumb_cache = {}
+        self.renderer = Renderer()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(26, 22, 26, 22)
+        root.setSpacing(14)
+        top = QHBoxLayout()
+        top.addWidget(label(tr("nav_library"), "h1"))
+        top.addStretch()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(tr("search"))
+        self.search.addAction(icon("search", "#8d8d9c", 16), QLineEdit.LeadingPosition)
+        self.search.setFixedWidth(260)
+        self.search.textChanged.connect(self.rebuild)
+        top.addWidget(self.search)
+        addb = QPushButton(tr("add_filter"))
+        addb.setObjectName("primary")
+        addb.setIcon(icon("plus", "#ffffff", 16))
+        menu = QMenu(addb)
+        menu.addAction(icon("image", size=16), tr("from_image"), win.add_from_image)
+        menu.addAction(icon("package", size=16), tr("import_pkg"), win.import_package)
+        addb.setMenu(menu)
+        top.addWidget(addb)
+        root.addLayout(top)
+
+        tags = QHBoxLayout()
+        tags.setSpacing(6)
+        self.tag = "all"
+        self.tag_btns = {}
+        for t in self.TAGS:
+            b = QPushButton(tr("all") if t == "all" else tr("tag_" + t))
+            b.setObjectName("tag")
+            b.setCheckable(True)
+            b.setChecked(t == "all")
+            b.clicked.connect(lambda _=0, t=t: self.set_tag(t))
+            self.tag_btns[t] = b
+            tags.addWidget(b)
+        tags.addStretch()
+        root.addLayout(tags)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.grid_host = QWidget()
+        self.grid_host.setObjectName("scrollhost")
+        self.scroll.viewport().setStyleSheet("background: transparent;")
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setSpacing(14)
+        self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.scroll.setWidget(self.grid_host)
+        root.addWidget(self.scroll, 1)
+        self._cols = 0
+        self.rebuild()
+
+    def set_tag(self, t):
+        self.tag = t
+        for k, b in self.tag_btns.items():
+            b.setChecked(k == t)
+        self.rebuild()
+
+    def thumb(self, fdef):
+        key = (fdef.id, str(sorted(fdef.params.items())) if fdef.params else "")
+        if key not in self.thumb_cache:
+            img = make_thumbnail(self.renderer, fdef, (234, 170))
+            self.thumb_cache[key] = cv_to_pixmap(img)
+        return self.thumb_cache[key]
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self.rebuild)
+
+    def resizeEvent(self, e):
+        cols = max(1, (self.scroll.viewport().width() - 10) // 264)
+        if cols != self._cols:
+            self.rebuild()
+        super().resizeEvent(e)
+
+    def rebuild(self):
+        while self.grid.count():
+            it = self.grid.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        q = self.search.text().strip().lower()
+        items = []
+        for f in self.win.library.filters:
+            if self.tag != "all" and self.tag not in f.tags:
+                continue
+            if q and q not in f.name.lower() and not any(q in t for t in f.tags):
+                continue
+            items.append(f)
+        self._cols = cols = max(1, (self.scroll.viewport().width() - 10) // 264)
+        for i, f in enumerate(items):
+            self.grid.addWidget(FilterCard(self.win, f, self.thumb(f)), i // cols, i % cols)
+
+
+# ---------------------------------------------------------------------------
+class SettingsPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        s = win.settings
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(26, 22, 26, 22)
+        outer.addWidget(label(tr("nav_settings"), "h1"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        host = QWidget()
+        host.setObjectName("scrollhost")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(host)
+        lay.setSpacing(14)
+        lay.setContentsMargins(0, 8, 0, 0)
+
+        # camera
+        cam = self._section(lay, "cam", tr("camera"))
+        self.cam_combo = QComboBox()
+        for i, n in list_cameras():
+            if "virtual" in n.lower():
+                continue  # never loop our own output back in
+            self.cam_combo.addItem(n, i)
+        idx = self.cam_combo.findData(s["camera_index"])
+        self.cam_combo.setCurrentIndex(max(0, idx))
+        self.cam_combo.currentIndexChanged.connect(lambda i: self._set("camera_index", self.cam_combo.itemData(i), reopen=True))
+        self._row(cam, tr("camera"), self.cam_combo, tr("camera_help"))
+        res = QComboBox()
+        for r in ("640x480", "1280x720", "1920x1080"):
+            res.addItem(r, r)
+        res.setCurrentIndex(max(0, res.findData(s["resolution"])))
+        res.currentIndexChanged.connect(lambda i: self._set("resolution", res.itemData(i), reopen=True))
+        self._row(cam, tr("resolution"), res)
+        fps = QComboBox()
+        for f in (30, 60):
+            fps.addItem(str(f), f)
+        fps.setCurrentIndex(max(0, fps.findData(s["fps"])))
+        fps.currentIndexChanged.connect(lambda i: self._set("fps", fps.itemData(i), reopen=True))
+        self._row(cam, tr("fps"), fps)
+
+        # tracking
+        trk = self._section(lay, "eye", tr("tracking"))
+        q = QComboBox()
+        for k in ("fast", "balanced", "max"):
+            q.addItem(tr("q_" + k), k)
+        q.setCurrentIndex(max(0, q.findData(s["quality"])))
+        q.currentIndexChanged.connect(lambda i: self._set("quality", q.itemData(i), rebuild=True))
+        self._row(trk, tr("quality"), q, tr("quality_help"))
+        self._row(trk, tr("hold"), self._slider(0.3, 4.0, s["hold_seconds"], "hold_seconds"), tr("hold_help"))
+        self._row(trk, tr("smoothing"), self._slider(0.0, 1.0, s["smoothing"], "smoothing"), tr("smoothing_help"))
+        self._row(trk, tr("debug"), self._check("debug"), tr("debug_help"))
+
+        # output
+        out = self._section(lay, "live", tr("output"))
+        self._row(out, tr("vcam"), self._check("vcam"), tr("vcam_help"))
+        self._row(out, tr("mirror_preview"), self._check("mirror_preview"))
+        self._row(out, tr("mirror_output"), self._check("mirror_output"), tr("mirror_output_help"))
+
+        # look
+        look = self._section(lay, "image", tr("look"))
+        lang = QComboBox()
+        lang.addItem("English", "en")
+        lang.addItem("Čeština", "cs")
+        lang.setCurrentIndex(max(0, lang.findData(s["language"])))
+        lang.currentIndexChanged.connect(lambda i: win.set_language(lang.itemData(i)))
+        self._row(look, tr("language"), lang)
+        acc = QHBoxLayout()
+        for c in ("#8b5cf6", "#ef4444", "#22c55e", "#06b6d4", "#f59e0b", "#ec4899"):
+            b = QPushButton()
+            b.setFixedSize(26, 26)
+            ring = "2px solid white" if c == s["accent"] else "1px solid #333"
+            b.setStyleSheet(f"background:{c}; border-radius:13px; border:{ring}; padding:0;")
+            b.clicked.connect(lambda _=0, c=c: win.set_accent(c))
+            acc.addWidget(b)
+        accw = QWidget()
+        accw.setLayout(acc)
+        self._row(look, tr("accent"), accw)
+        lay.addWidget(label(f"{core.APP_NAME} {core.VERSION}", "muted"))
+        lay.addStretch()
+        scroll.setWidget(host)
+        outer.addWidget(scroll, 1)
+
+    def _section(self, lay, ic, title):
+        card = QFrame()
+        card.setObjectName("card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 14, 18, 14)
+        v.setSpacing(10)
+        h = QHBoxLayout()
+        il = QLabel()
+        il.setPixmap(icon(ic, size=18).pixmap(18, 18))
+        h.addWidget(il)
+        h.addWidget(label(title, "h2"))
+        h.addStretch()
+        v.addLayout(h)
+        lay.addWidget(card)
+        return v
+
+    def _row(self, v, text, widget, help_text=None):
+        r = QHBoxLayout()
+        l = label(text)
+        r.addWidget(l)
+        if help_text:
+            r.addWidget(help_dot(help_text))
+        r.addStretch()
+        if isinstance(widget, QSlider):
+            widget.setFixedWidth(240)
+        elif isinstance(widget, QComboBox):
+            widget.setMinimumWidth(240)
+        r.addWidget(widget)
+        v.addLayout(r)
+
+    def _check(self, key):
+        cb = QCheckBox()
+        cb.setChecked(bool(self.win.settings.get(key)))
+        cb.toggled.connect(lambda v: self._set(key, v))
+        return cb
+
+    def _slider(self, lo, hi, val, key):
+        s = QSlider(Qt.Horizontal)
+        s.setRange(0, 1000)
+        s.setValue(int((float(val) - lo) / (hi - lo) * 1000))
+        s.sliderReleased.connect(lambda: self._set(key, round(lo + (hi - lo) * s.value() / 1000, 3), rebuild=True))
+        return s
+
+    def _set(self, key, value, reopen=False, rebuild=False):
+        self.win.settings[key] = value
+        self.win.settings.save()
+        if reopen:
+            self.win.engine.request_reopen()
+        if rebuild:
+            self.win.engine.request_rebuild()
+        if key == "vcam":
+            self.win.sync_vcam_toggle()
+
+
+# ---------------------------------------------------------------------------
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.settings = core.Settings()
+        set_lang(self.settings.get("language", "en"))
+        self.library = Library(core.BUILTIN_FILTERS, core.USER_FILTERS)
+        self.layers: list[Layer] = []
+        self.trying: Layer | None = None
+        self._restore_layers()
+        self.setWindowTitle(core.APP_NAME)
+        self.resize(1320, 820)
+        self.setMinimumSize(1080, 640)
+        self.engine = Engine(self.settings, self.current_layers)
+        self.build_ui()
+        self.engine.frame_ready.connect(lambda img: self.live.preview.set_image(img))
+        self.engine.stats.connect(lambda s: self.live.on_stats(s))
+        self.engine.status.connect(self.on_status)
+        self.engine.progress.connect(self.on_progress)
+        self._persist_timer = QTimer(self, singleShot=True, interval=600)
+        self._persist_timer.timeout.connect(self.persist_layers)
+        self.engine.start()
+
+    # ------------------------------------------------------------ layout
+    def build_ui(self):
+        QApplication.instance().setStyleSheet(qss(self.settings["accent"]))
+        root = QWidget()
+        root.setObjectName("root")
+        h = QHBoxLayout(root)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        side = QFrame()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(220)
+        sv = QVBoxLayout(side)
+        sv.setContentsMargins(14, 20, 14, 16)
+        sv.setSpacing(4)
+        logo = QHBoxLayout()
+        dot = QLabel()
+        dot.setFixedSize(26, 26)
+        dot.setStyleSheet(f"background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {self.settings['accent']}, stop:1 #111118);"
+                          "border-radius: 8px;")
+        logo.addWidget(dot)
+        logo.addWidget(label("veil", "logo"))
+        logo.addStretch()
+        sv.addLayout(logo)
+        sv.addSpacing(18)
+        self.nav = []
+        for i, (ic, key) in enumerate((("live", "nav_live"), ("library", "nav_library"), ("settings", "nav_settings"))):
+            b = QPushButton("  " + tr(key))
+            b.setObjectName("navbtn")
+            b.setIcon(icon(ic, size=18))
+            b.setIconSize(QSize(18, 18))
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=0, i=i: self.go(i))
+            sv.addWidget(b)
+            self.nav.append(b)
+        sv.addStretch()
+        vc = QFrame()
+        vc.setObjectName("card")
+        vl = QVBoxLayout(vc)
+        vl.setContentsMargins(12, 10, 12, 10)
+        r = QHBoxLayout()
+        vt = label(tr("vcam"), "h2")
+        vt.setStyleSheet("font-size:12px;")
+        r.addWidget(vt)
+        r.addWidget(help_dot(tr("vcam_help")))
+        r.addStretch()
+        self.vcam_toggle = QCheckBox()
+        self.vcam_toggle.setChecked(bool(self.settings.get("vcam")))
+        self.vcam_toggle.toggled.connect(self._vcam_toggled)
+        r.addWidget(self.vcam_toggle)
+        vl.addLayout(r)
+        self.vcam_note = label("OBS Virtual Camera", "muted")
+        vl.addWidget(self.vcam_note)
+        sv.addWidget(vc)
+        h.addWidget(side)
+
+        self.stack = QStackedWidget()
+        self.live = LivePage(self)
+        self.lib_page = LibraryPage(self)
+        self.settings_page = SettingsPage(self)
+        for p in (self.live, self.lib_page, self.settings_page):
+            self.stack.addWidget(p)
+        h.addWidget(self.stack, 1)
+        self.setCentralWidget(root)
+
+        self.toast = label("", "toast")
+        self.toast.setParent(root)
+        self.toast.hide()
+        self._toast_timer = QTimer(self, singleShot=True, interval=2200)
+        self._toast_timer.timeout.connect(self.toast.hide)
+        self.go(getattr(self, "_page", 0))
+
+    def go(self, i):
+        self._page = i
+        self.stack.setCurrentIndex(i)
+        for j, b in enumerate(self.nav):
+            b.setChecked(i == j)
+
+    def show_toast(self, text):
+        self.toast.setText(text)
+        self.toast.adjustSize()
+        cw = self.centralWidget()
+        self.toast.move(cw.width() - self.toast.width() - 24, cw.height() - self.toast.height() - 24)
+        self.toast.raise_()
+        self.toast.show()
+        self._toast_timer.start()
+
+    def set_language(self, lang):
+        self.settings["language"] = lang
+        self.settings.save()
+        set_lang(lang)
+        self.build_ui()
+        self.go(2)
+
+    def set_accent(self, c):
+        self.settings["accent"] = c
+        self.settings.save()
+        self.build_ui()
+        self.go(2)
+
+    # ------------------------------------------------------------ engine glue
+    def current_layers(self):
+        out = list(self.layers)
+        if self.trying is not None:
+            out.append(self.trying)
+        return out
+
+    def on_status(self, kind, msg):
+        key, _, extra = msg.partition(":")
+        text = tr(key)
+        if key == "vcam_on":
+            text = f"{tr('vcam')}: {extra}"
+            self.vcam_note.setText(extra)
+        if key in ("vcam_fail",):
+            self.sync_vcam_toggle()
+            QMessageBox.warning(self, tr("vcam"), tr("vcam_fail") + "\n\n" + extra)
+        self.live.status_line.setText(text if kind != "ok" or key != "camera_ok" else "")
+        if key in ("models_fail", "tracker_fail"):
+            self.live.progress.hide()
+        if kind == "loading":
+            self.live.status_line.setText(text)
+
+    def on_progress(self, text, p):
+        bar = self.live.progress
+        if p >= 1.0:
+            bar.hide()
+            self.live.status_line.setText("")
+        else:
+            bar.show()
+            bar.setValue(int(p * 100))
+            self.live.status_line.setText(text)
+
+    def _vcam_toggled(self, v):
+        self.settings["vcam"] = v
+        self.settings.save()
+
+    def sync_vcam_toggle(self):
+        self.vcam_toggle.blockSignals(True)
+        self.vcam_toggle.setChecked(bool(self.settings.get("vcam")))
+        self.vcam_toggle.blockSignals(False)
+
+    # ------------------------------------------------------------ layers
+    def _restore_layers(self):
+        for d in self.settings.get("layers", []):
+            f = self.library.get(d.get("id"))
+            if f:
+                p = f.full_params()
+                p.update(d.get("params", {}))
+                self.layers.append(Layer(f, p, float(d.get("opacity", 1.0)), bool(d.get("enabled", True))))
+
+    def persist_layers(self):
+        self.settings["layers"] = [{"id": L.fdef.id, "params": L.params, "opacity": L.opacity, "enabled": L.enabled}
+                                   for L in self.layers]
+        self.settings.save()
+
+    def persist_layers_later(self):
+        self._persist_timer.start()
+
+    def add_layer(self, fdef):
+        L = Layer(fdef, fdef.full_params())
+        self.layers = self.layers + [L]
+        self.live.selected_uid = L.uid
+        self.persist_layers()
+        self.live.refresh_layers()
+        self.show_toast(f"{tr('added')}: {fdef.name}")
+
+    def remove_layer(self, L):
+        self.layers = [x for x in self.layers if x.uid != L.uid]
+        self.persist_layers()
+        self.live.refresh_layers()
+
+    def move_layer(self, idx, d):
+        j = idx + d
+        if 0 <= j < len(self.layers):
+            ls = list(self.layers)
+            ls[idx], ls[j] = ls[j], ls[idx]
+            self.layers = ls
+            self.persist_layers()
+            self.live.refresh_layers()
+
+    def try_filter(self, fdef):
+        self.trying = Layer(fdef, fdef.full_params())
+        self.live.selected_uid = None
+        self.live.set_trying(self.trying)
+        self.go(0)
+
+    def keep_trying(self):
+        if self.trying:
+            L = self.trying
+            self.trying = None
+            self.layers = self.layers + [L]
+            self.live.selected_uid = L.uid
+            self.persist_layers()
+            self.live.set_trying(None)
+            self.live.refresh_layers()
+
+    def stop_trying(self):
+        self.trying = None
+        self.live.set_trying(None)
+        self.live.refresh_layers()
+
+    # ------------------------------------------------------------ library actions
+    def _after_library_change(self, toast):
+        self.lib_page.rebuild()
+        self.show_toast(toast)
+
+    def save_layer_as_filter(self, L):
+        nf = self.library.duplicate(L.fdef, L.params)
+        self._after_library_change(f"{tr('saved')}: {nf.name}")
+
+    def add_from_image(self):
+        fn, _ = QFileDialog.getOpenFileName(self, tr("from_image"), "", "Images (*.png *.webp *.jpg *.jpeg)")
+        if fn:
+            f = self.library.add_from_image(fn)
+            self._after_library_change(f"{tr('added')}: {f.name}")
+            self.try_filter(f)
+
+    def import_package(self):
+        fn, _ = QFileDialog.getOpenFileName(self, tr("import_pkg"), "", "Veil filter (*.veil *.zip)")
+        if fn:
+            try:
+                f = self.library.import_package(fn)
+                self._after_library_change(f"{tr('imported')}: {f.name}")
+            except Exception as e:
+                QMessageBox.warning(self, tr("import_pkg"), str(e))
+
+    def export_filter(self, fdef):
+        fn, _ = QFileDialog.getSaveFileName(self, tr("export"), f"{fdef.name}.veil", "Veil filter (*.veil)")
+        if fn:
+            self.library.export_package(fdef, fn)
+            self.show_toast(tr("exported"))
+
+    def delete_filter(self, fdef):
+        if QMessageBox.question(self, tr("delete"), tr("delete_q")) == QMessageBox.Yes:
+            self.layers = [L for L in self.layers if L.fdef.id != fdef.id]
+            self.library.delete(fdef)
+            self.persist_layers()
+            self.live.refresh_layers()
+            self.lib_page.rebuild()
+
+    def closeEvent(self, e):
+        self.persist_layers()
+        self.engine.stop()
+        super().closeEvent(e)

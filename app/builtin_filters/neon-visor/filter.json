@@ -1,0 +1,14 @@
+{
+  "id": "neon-visor",
+  "name": "Neon Visor",
+  "type": "visor",
+  "author": "Veil",
+  "tags": [
+    "cyberpunk",
+    "fun"
+  ],
+  "params": {
+    "color": "#18f0ff",
+    "glow": 0.8
+  }
+}

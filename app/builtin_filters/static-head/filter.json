@@ -1,0 +1,14 @@
+{
+  "id": "static-head",
+  "name": "Static Head",
+  "type": "noise",
+  "author": "Veil",
+  "tags": [
+    "censor",
+    "privacy"
+  ],
+  "params": {
+    "strength": 1.0,
+    "area": "head"
+  }
+}

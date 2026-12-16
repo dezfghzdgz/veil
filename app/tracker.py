@@ -1,0 +1,527 @@
+"""Head tracker that keeps working when you turn your head.
+
+Pipeline (per frame):
+  1. Face landmarks (MediaPipe Face Landmarker, 478 points)  -> best quality
+  2. Body keypoints (MediaPipe Pose: nose, eyes, ears, mouth) -> works in profile
+  3. Optical flow on the last known head region               -> bridges short gaps
+  4. Hold + predict (constant velocity), then fade out        -> never "pops" off
+
+All sources feed one 3D head pose (rotation + translation, solved with PnP
+against a small 3D head model), which is smoothed with a One Euro filter.
+Filters are drawn in head space, so they rotate with the head and wrap
+around to the side of the head in profile.
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+# --------------------------------------------------------------------------
+# 3D head model (centimetres). OpenCV camera convention: x right, y down,
+# z away from the camera. Origin = centre of the head (between the ears).
+# "_r" = the person's right side (left side of a non-mirrored image).
+# --------------------------------------------------------------------------
+MODEL = {
+    "nose":    (0.0, 0.3, -10.6),
+    "bridge":  (0.0, -3.2, -9.4),
+    "chin":    (0.0, 7.6, -8.2),
+    "eye_r":   (-3.2, -3.1, -7.9),
+    "eye_l":   (3.2, -3.1, -7.9),
+    "mouth_r": (-2.4, 3.7, -8.4),
+    "mouth_l": (2.4, 3.7, -8.4),
+    "cheek_r": (-6.9, -0.6, -4.0),
+    "cheek_l": (6.9, -0.6, -4.0),
+    "ear_r":   (-7.6, -1.2, 0.6),
+    "ear_l":   (7.6, -1.2, 0.6),
+}
+
+# MediaPipe face mesh indices -> model keys (pairs are averaged)
+FACE_IDX = {
+    "nose": (1,),
+    "bridge": (168,),
+    "chin": (152,),
+    "eye_r": (33, 133),
+    "eye_l": (263, 362),
+    "mouth_r": (61,),
+    "mouth_l": (291,),
+    "cheek_r": (234,),
+    "cheek_l": (454,),
+}
+EYE_R_CONTOUR = [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7]
+EYE_L_CONTOUR = [263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 380, 374, 373, 390, 249]
+
+# MediaPipe pose indices -> model keys
+POSE_IDX = {
+    "nose": 0,
+    "eye_l": 2,
+    "eye_r": 5,
+    "ear_l": 7,
+    "ear_r": 8,
+    "mouth_l": 9,
+    "mouth_r": 10,
+}
+
+
+# --------------------------------------------------------------------------
+# One Euro filter: smooth when still, responsive when moving fast.
+# --------------------------------------------------------------------------
+class OneEuro:
+    def __init__(self, min_cutoff=1.2, beta=0.04, d_cutoff=1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.x = None
+        self.dx = None
+        self.t = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def reset(self):
+        self.x = self.dx = self.t = None
+
+    def __call__(self, x, t):
+        x = np.asarray(x, dtype=np.float64)
+        if self.x is None:
+            self.x, self.dx, self.t = x.copy(), np.zeros_like(x), t
+            return x
+        dt = max(t - self.t, 1e-3)
+        self.t = t
+        dx = (x - self.x) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        self.dx = a_d * dx + (1 - a_d) * self.dx
+        cutoff = self.min_cutoff + self.beta * np.linalg.norm(self.dx)
+        a = self._alpha(cutoff, dt)
+        self.x = a * x + (1 - a) * self.x
+        return self.x
+
+
+def rvec_to_quat(rvec):
+    R, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3, 1))
+    q = np.empty(4)
+    tr = np.trace(R)
+    if tr > 0:
+        s = math.sqrt(tr + 1.0) * 2
+        q[0] = 0.25 * s
+        q[1] = (R[2, 1] - R[1, 2]) / s
+        q[2] = (R[0, 2] - R[2, 0]) / s
+        q[3] = (R[1, 0] - R[0, 1]) / s
+    else:
+        i = int(np.argmax(np.diag(R)))
+        if i == 0:
+            s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+            q[:] = [(R[2, 1] - R[1, 2]) / s, 0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s]
+        elif i == 1:
+            s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+            q[:] = [(R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s]
+        else:
+            s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+            q[:] = [(R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s]
+    return q / np.linalg.norm(q)
+
+
+def quat_to_rvec(q):
+    w, x, y, z = q / np.linalg.norm(q)
+    R = np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+    rvec, _ = cv2.Rodrigues(R)
+    return rvec.reshape(3)
+
+
+def rot_angle_between(rv1, rv2):
+    R1, _ = cv2.Rodrigues(np.asarray(rv1, dtype=np.float64).reshape(3, 1))
+    R2, _ = cv2.Rodrigues(np.asarray(rv2, dtype=np.float64).reshape(3, 1))
+    c = (np.trace(R1.T @ R2) - 1) / 2
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+def camera_matrix(w, h, hfov_deg=60.0):
+    f = (w / 2) / math.tan(math.radians(hfov_deg) / 2)
+    return np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]], dtype=np.float64)
+
+
+@dataclass
+class HeadState:
+    ok: bool = False
+    rvec: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    tvec: np.ndarray = field(default_factory=lambda: np.array([0.0, 0.0, 60.0]))
+    K: np.ndarray | None = None
+    source: str = "none"          # face | body | flow | hold | none
+    alpha: float = 0.0            # 0..1 visibility (fades out when truly lost)
+    face_pts: np.ndarray | None = None  # 478x2 pixel landmarks when the face mesh is valid
+    keypoints: dict | None = None # model key -> (x, y) pixel used this frame (debug)
+
+    @property
+    def yaw_deg(self):
+        R, _ = cv2.Rodrigues(self.rvec.reshape(3, 1))
+        fwd = R @ np.array([0, 0, -1.0])  # head "forward" in camera space
+        return math.degrees(math.atan2(fwd[0], -fwd[2]))
+
+    def project(self, pts3):
+        pts3 = np.asarray(pts3, dtype=np.float64).reshape(-1, 3)
+        out, _ = cv2.projectPoints(pts3, self.rvec.reshape(3, 1), self.tvec.reshape(3, 1), self.K, None)
+        return out.reshape(-1, 2)
+
+    def to_camera(self, pts3):
+        R, _ = cv2.Rodrigues(self.rvec.reshape(3, 1))
+        return (np.asarray(pts3, dtype=np.float64).reshape(-1, 3) @ R.T) + self.tvec.reshape(1, 3)
+
+    def rotate(self, vecs3):
+        R, _ = cv2.Rodrigues(self.rvec.reshape(3, 1))
+        return np.asarray(vecs3, dtype=np.float64).reshape(-1, 3) @ R.T
+
+
+QUALITY = {
+    # pose model, run pose every frame?, face confidence
+    "fast": ("lite", False),
+    "balanced": ("full", False),
+    "max": ("full", True),
+}
+
+
+class HeadTracker:
+    def __init__(self, face_model: str | None, pose_model_full: str | None,
+                 pose_model_lite: str | None = None, quality="max",
+                 hold_seconds=1.5, smoothing=0.5):
+        self.quality = quality
+        self.hold_seconds = hold_seconds
+        self.set_smoothing(smoothing)
+        self.face = None
+        self.pose = None
+        self._last_ts = -1
+        if face_model:
+            self._init_detectors(face_model, pose_model_full, pose_model_lite)
+        self.reset()
+
+    # ---------------------------------------------------------------- setup
+    def _init_detectors(self, face_model, pose_full, pose_lite):
+        import mediapipe as mp  # noqa: F401
+        from mediapipe.tasks.python import BaseOptions, vision
+        self._mp_image = __import__("mediapipe").Image
+        self._mp_fmt = __import__("mediapipe").ImageFormat
+        self.face = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=face_model),
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=1,
+            min_face_detection_confidence=0.45,
+            min_face_presence_confidence=0.45,
+            min_tracking_confidence=0.45,
+        ))
+        which = QUALITY.get(self.quality, QUALITY["max"])[0]
+        pose_path = pose_full if (which == "full" or not pose_lite) else pose_lite
+        if pose_path:
+            self.pose = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=pose_path),
+                running_mode=vision.RunningMode.VIDEO,
+                num_poses=1,
+                min_pose_detection_confidence=0.4,
+                min_pose_presence_confidence=0.4,
+                min_tracking_confidence=0.4,
+            ))
+
+    def set_smoothing(self, s):
+        """s: 0 = raw/fast, 1 = very smooth."""
+        s = float(np.clip(s, 0, 1))
+        self.smoothing = s
+        min_cut = 4.0 - 3.4 * s
+        beta = 0.08 - 0.06 * s
+        self.f_t = OneEuro(min_cut, beta * 1.5)
+        self.f_q = OneEuro(min_cut, beta * 60)
+        self.f_face = OneEuro(min_cut * 1.5, beta)
+
+    def reset(self):
+        self.state = HeadState()
+        self.raw_rvec = None
+        self.raw_tvec = None
+        self.vel_t = np.zeros(3)
+        self.vel_r = np.zeros(3)
+        self.last_good_t = None
+        self.last_time = None
+        self.prev_gray = None
+        self.flow_pts = None
+        self.K = None
+        self.prev_q = None
+        self.rejects = 0
+        for f in (self.f_t, self.f_q, self.f_face):
+            f.reset()
+
+    def close(self):
+        for d in (self.face, self.pose):
+            try:
+                d and d.close()
+            except Exception:
+                pass
+
+    # ---------------------------------------------------------------- detect
+    def _detect(self, frame_bgr, ts_ms):
+        h, w = frame_bgr.shape[:2]
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        img = self._mp_image(image_format=self._mp_fmt.SRGB, data=rgb)
+        face_kp, face_pts, pose_kp = None, None, None
+
+        fr = self.face.detect_for_video(img, ts_ms)
+        if fr.face_landmarks:
+            lm = fr.face_landmarks[0]
+            face_pts = np.array([(p.x * w, p.y * h) for p in lm], dtype=np.float64)
+            face_kp = {k: face_pts[list(idx)].mean(axis=0) for k, idx in FACE_IDX.items()}
+
+        need_pose = self.pose is not None and (
+            QUALITY.get(self.quality, QUALITY["max"])[1]
+            or face_kp is None
+            or abs(self.state.yaw_deg) > 35
+        )
+        if need_pose:
+            pr = self.pose.detect_for_video(img, ts_ms)
+            if pr.pose_landmarks:
+                lm = pr.pose_landmarks[0]
+                pose_kp = {}
+                for k, i in POSE_IDX.items():
+                    p = lm[i]
+                    vis = min(getattr(p, "visibility", 1.0) or 0.0, getattr(p, "presence", 1.0) or 1.0)
+                    if 0 <= p.x <= 1 and 0 <= p.y <= 1:
+                        pose_kp[k] = (np.array([p.x * w, p.y * h]), float(vis))
+        return face_kp, face_pts, pose_kp
+
+    # ---------------------------------------------------------------- update
+    def update(self, frame_bgr, ts_ms: int | None = None) -> HeadState:
+        h, w = frame_bgr.shape[:2]
+        if self.K is None or self.K[0, 2] * 2 != w:
+            self.K = camera_matrix(w, h)
+        if ts_ms is None:
+            ts_ms = int(time.monotonic() * 1000)
+        if ts_ms <= self._last_ts:
+            ts_ms = self._last_ts + 1
+        self._last_ts = ts_ms
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        if self.face is not None:
+            face_kp, face_pts, pose_kp = self._detect(frame_bgr, ts_ms)
+        else:
+            face_kp = face_pts = pose_kp = None
+        st = self.update_from_keypoints(face_kp, face_pts, pose_kp, ts_ms / 1000.0, gray, (w, h))
+        return st
+
+    def _solve(self, kp: dict, use_guess: bool):
+        keys = [k for k in kp if k in MODEL]
+        if len(keys) < 4:
+            return None
+        obj = np.array([MODEL[k] for k in keys], dtype=np.float64)
+        img = np.array([kp[k] for k in keys], dtype=np.float64)
+        flags = cv2.SOLVEPNP_ITERATIVE
+        if use_guess and self.raw_rvec is not None:
+            rv = self.raw_rvec.reshape(3, 1).copy()
+            tv = self.raw_tvec.reshape(3, 1).copy()
+            ok, rv, tv = cv2.solvePnP(obj, img, self.K, None, rv, tv, True, flags)
+        else:
+            if len(keys) >= 6:
+                ok, rv, tv = cv2.solvePnP(obj, img, self.K, None, flags=cv2.SOLVEPNP_SQPNP)
+            else:
+                ok, rv, tv = cv2.solvePnP(obj, img, self.K, None, flags=cv2.SOLVEPNP_EPNP)
+                if ok:
+                    ok, rv, tv = cv2.solvePnP(obj, img, self.K, None, rv, tv, True, flags)
+        if not ok:
+            return None
+        rv, tv = rv.reshape(3), tv.reshape(3)
+        if not (8.0 < tv[2] < 400.0):
+            return None
+        proj, _ = cv2.projectPoints(obj, rv.reshape(3, 1), tv.reshape(3, 1), self.K, None)
+        err = np.linalg.norm(proj.reshape(-1, 2) - img, axis=1).mean()
+        # error relative to head size in pixels
+        head_px = self.K[0, 0] * 15.0 / tv[2]
+        if err > head_px * 0.25:
+            return None
+        return rv, tv, err
+
+    def _accept(self, rv, tv, t):
+        """Reject sudden flips (PnP ambiguity) unless they persist for a few frames."""
+        if self.raw_rvec is not None and self.last_good_t is not None and t - self.last_good_t < 0.5:
+            if rot_angle_between(self.raw_rvec, rv) > 55:
+                self.rejects += 1
+                if self.rejects < 8:
+                    return False
+        self.rejects = 0
+        return True
+
+    def update_from_keypoints(self, face_kp, face_pts, pose_kp, t, gray=None, size=None):
+        """Fuse detections into one head pose. Usable without MediaPipe (tests)."""
+        if self.K is None and size is not None:
+            self.K = camera_matrix(*size)
+        dt = 1 / 30 if self.last_time is None else max(1e-3, t - self.last_time)
+        self.last_time = t
+        source, solved, kp_used = None, None, None
+
+        # 1) face mesh (+ visible ears from the body model)
+        if face_kp is not None:
+            kp = dict(face_kp)
+            if pose_kp:
+                for ear in ("ear_l", "ear_r"):
+                    if ear in pose_kp and pose_kp[ear][1] > 0.75:
+                        kp[ear] = pose_kp[ear][0]
+            solved = self._solve(kp, use_guess=True) or self._solve(face_kp, use_guess=False)
+            if solved:
+                source, kp_used = "face", kp
+
+        # 2) body keypoints (profile / looking away)
+        if solved is None and pose_kp:
+            kp = {k: v[0] for k, v in pose_kp.items() if v[1] > 0.5}
+            solved = self._solve(kp, use_guess=True)
+            if solved:
+                source, kp_used = "body", kp
+            elif len(kp) >= 1 and self.raw_tvec is not None:
+                # too few points for full 3D: slide the previous pose so its
+                # projected points line up with what we still see
+                self._shift_to(kp)
+                source, kp_used = "body", kp
+                self.last_good_t = t
+
+        if solved is not None:
+            rv, tv, _ = solved
+            if self._accept(rv, tv, t):
+                if self.raw_tvec is not None:
+                    self.vel_t = 0.6 * self.vel_t + 0.4 * (tv - self.raw_tvec) / dt
+                    self.vel_r = 0.6 * self.vel_r + 0.4 * (rv - self.raw_rvec) / dt
+                self.raw_rvec, self.raw_tvec = rv, tv
+            else:
+                # we still see the head - keep rotation, follow its position
+                self._shift_to(kp_used)
+            self.last_good_t = t
+
+        # 3) optical flow / 4) hold + predict
+        if source is None:
+            moved = self._flow(gray) if gray is not None else False
+            if moved:
+                source = "flow"
+                self.last_good_t = t if self.last_good_t is None else self.last_good_t
+            elif self.raw_tvec is not None:
+                source = "hold"
+                since = t - (self.last_good_t or t)
+                decay = max(0.0, 1.0 - since / max(self.hold_seconds, 0.1))
+                self.raw_tvec = self.raw_tvec + self.vel_t * dt * decay
+                self.raw_rvec = self.raw_rvec + self.vel_r * dt * decay * 0.5
+                self.vel_t *= 0.85
+                self.vel_r *= 0.85
+
+        st = self.state
+        st.K = self.K
+        if self.raw_tvec is None:
+            st.ok, st.alpha, st.source = False, 0.0, "none"
+            self.prev_gray = gray
+            return st
+
+        # alpha: 1 while tracked, fade after hold time
+        since = t - (self.last_good_t or t)
+        if source in ("face", "body"):
+            target_alpha = 1.0
+        elif source == "flow" and since < self.hold_seconds * 2:
+            target_alpha = 1.0
+        elif since < self.hold_seconds:
+            target_alpha = 1.0
+        else:
+            target_alpha = 0.0
+        st.alpha = st.alpha + (target_alpha - st.alpha) * min(1.0, dt * (12 if target_alpha > st.alpha else 4))
+        if st.alpha < 0.02 and target_alpha == 0.0:
+            self.raw_tvec = None
+            self.raw_rvec = None
+            st.ok, st.source = False, "none"
+            for f in (self.f_t, self.f_q, self.f_face):
+                f.reset()
+            self.prev_gray = gray
+            return st
+
+        # smoothing (quaternion keeps rotations continuous)
+        q = rvec_to_quat(self.raw_rvec)
+        if self.prev_q is not None and np.dot(q, self.prev_q) < 0:
+            q = -q
+        self.prev_q = q
+        qs = self.f_q(q, t)
+        st.rvec = quat_to_rvec(qs)
+        st.tvec = self.f_t(self.raw_tvec, t)
+        st.ok = True
+        st.source = source or "hold"
+        st.keypoints = kp_used
+        st.face_pts = self.f_face(face_pts, t) if (face_pts is not None and source == "face") else None
+        if st.face_pts is None:
+            self.f_face.reset()
+
+        # refresh flow points from the current head region
+        if gray is not None and source in ("face", "body"):
+            self._seed_flow(gray, st)
+        self.prev_gray = gray
+        return st
+
+    def _shift_to(self, kp):
+        keys = [k for k in kp if k in MODEL]
+        if not keys:
+            return
+        obj = np.array([MODEL[k] for k in keys])
+        proj, _ = cv2.projectPoints(obj, self.raw_rvec.reshape(3, 1), self.raw_tvec.reshape(3, 1), self.K, None)
+        d = np.array([kp[k] for k in keys]).mean(axis=0) - proj.reshape(-1, 2).mean(axis=0)
+        z = self.raw_tvec[2]
+        self.raw_tvec = self.raw_tvec + np.array([d[0] * z / self.K[0, 0], d[1] * z / self.K[1, 1], 0.0])
+
+    # ---------------------------------------------------------------- optical flow
+    def _head_rect(self, st, w, h):
+        corners = []
+        for x in (-8, 8):
+            for y in (-11, 9):
+                for z in (-10, 4):
+                    corners.append((x, y, z))
+        p = st.project(corners) if st.K is not None else None
+        if p is None:
+            return None
+        x0, y0 = np.clip(p.min(axis=0), 0, [w - 1, h - 1]).astype(int)
+        x1, y1 = np.clip(p.max(axis=0), 0, [w - 1, h - 1]).astype(int)
+        if x1 - x0 < 12 or y1 - y0 < 12:
+            return None
+        return x0, y0, x1, y1
+
+    def _seed_flow(self, gray, st):
+        h, w = gray.shape[:2]
+        r = self._head_rect(st, w, h)
+        if r is None:
+            self.flow_pts = None
+            return
+        x0, y0, x1, y1 = r
+        mask = np.zeros_like(gray)
+        mask[y0:y1, x0:x1] = 255
+        pts = cv2.goodFeaturesToTrack(gray, maxCorners=60, qualityLevel=0.01, minDistance=6, mask=mask)
+        self.flow_pts = pts
+
+    def _flow(self, gray):
+        if self.prev_gray is None or self.flow_pts is None or self.raw_tvec is None or len(self.flow_pts) < 6:
+            return False
+        nxt, stt, _ = cv2.calcOpticalFlowPyrLK(self.prev_gray, gray, self.flow_pts, None,
+                                               winSize=(21, 21), maxLevel=3)
+        good_old = self.flow_pts[stt.reshape(-1) == 1]
+        good_new = nxt[stt.reshape(-1) == 1]
+        if len(good_new) < 6:
+            self.flow_pts = None
+            return False
+        M, inl = cv2.estimateAffinePartial2D(good_old, good_new, method=cv2.RANSAC, ransacReprojThreshold=3.0)
+        if M is None:
+            return False
+        scale = math.hypot(M[0, 0], M[1, 0])
+        roll = math.atan2(M[1, 0], M[0, 0])
+        if not (0.8 < scale < 1.25):
+            return False
+        # move the head centre the same way the tracked patch moved
+        c = self.raw_tvec
+        cx = self.K[0, 0] * c[0] / c[2] + self.K[0, 2]
+        cy = self.K[1, 1] * c[1] / c[2] + self.K[1, 2]
+        nx = M[0, 0] * cx + M[0, 1] * cy + M[0, 2]
+        ny = M[1, 0] * cx + M[1, 1] * cy + M[1, 2]
+        z = c[2] / scale
+        self.raw_tvec = np.array([(nx - self.K[0, 2]) * z / self.K[0, 0], (ny - self.K[1, 2]) * z / self.K[1, 1], z])
+        R, _ = cv2.Rodrigues(self.raw_rvec.reshape(3, 1))
+        Rz = cv2.Rodrigues(np.array([[0.0], [0.0], [roll]]))[0]
+        self.raw_rvec = cv2.Rodrigues(Rz @ R)[0].reshape(3)
+        self.flow_pts = good_new.reshape(-1, 1, 2)
+        return True

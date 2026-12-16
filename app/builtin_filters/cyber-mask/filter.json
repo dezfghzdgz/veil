@@ -1,0 +1,17 @@
+{
+  "id": "cyber-mask",
+  "name": "Cyber Mask",
+  "type": "image",
+  "author": "Veil",
+  "tags": [
+    "cyberpunk",
+    "fun"
+  ],
+  "params": {
+    "size": 1.05,
+    "anchor": "mouth",
+    "offset_y": 0.6,
+    "wrap": true
+  },
+  "image": "overlay.png"
+}

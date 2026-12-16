@@ -1,0 +1,115 @@
+"""Paths, settings, model download."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.request
+
+APP_NAME = "Veil"
+VERSION = "0.1.0"
+
+
+def resource_dir():
+    """Folder with bundled files (PyInstaller) or the project folder."""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def data_dir():
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    d = os.path.join(base, APP_NAME)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+BUILTIN_FILTERS = os.path.join(resource_dir(), "app", "builtin_filters")
+USER_FILTERS = os.path.join(data_dir(), "filters")
+SETTINGS_FILE = os.path.join(data_dir(), "settings.json")
+
+MODELS = {
+    "face": ("face_landmarker.task",
+             "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"),
+    "pose_full": ("pose_landmarker_full.task",
+                  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"),
+    "pose_lite": ("pose_landmarker_lite.task",
+                  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"),
+}
+
+
+def model_path(key):
+    fn = MODELS[key][0]
+    for d in (os.path.join(resource_dir(), "models"), os.path.join(data_dir(), "models")):
+        p = os.path.join(d, fn)
+        if os.path.isfile(p) and os.path.getsize(p) > 1000:
+            return p
+    return None
+
+
+def ensure_models(progress=None):
+    """Download missing models into the data folder. progress(text, 0..1)."""
+    out_dir = os.path.join(data_dir(), "models")
+    os.makedirs(out_dir, exist_ok=True)
+    keys = list(MODELS)
+    for i, key in enumerate(keys):
+        if model_path(key):
+            continue
+        fn, url = MODELS[key]
+        tmp = os.path.join(out_dir, fn + ".part")
+        if progress:
+            progress(f"Downloading {fn}", i / len(keys))
+        with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if progress and total:
+                    progress(f"Downloading {fn}", (i + done / total) / len(keys))
+        os.replace(tmp, os.path.join(out_dir, fn))
+    if progress:
+        progress("Ready", 1.0)
+    return {k: model_path(k) for k in keys}
+
+
+DEFAULTS = {
+    "camera_index": 0,
+    "resolution": "1280x720",
+    "fps": 30,
+    "quality": "max",           # fast | balanced | max
+    "hold_seconds": 1.5,
+    "smoothing": 0.5,
+    "mirror_preview": True,
+    "mirror_output": False,
+    "debug": False,
+    "vcam": False,
+    "language": "en",
+    "accent": "#8b5cf6",
+    "layers": [],               # [{id, params, opacity, enabled}]
+}
+
+
+class Settings(dict):
+    def __init__(self):
+        super().__init__(DEFAULTS)
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                self.update(json.load(f))
+        except Exception:
+            pass
+
+    def save(self):
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump(dict(self), f, indent=2)
+        except Exception as e:
+            print("Settings save failed", e)
