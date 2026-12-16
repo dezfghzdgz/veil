@@ -1,0 +1,44 @@
+name: Build Veil (Windows)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Download tracking models
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path models | Out-Null
+          Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task -OutFile models/face_landmarker.task
+          Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task -OutFile models/pose_landmarker_full.task
+          Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task -OutFile models/pose_landmarker_lite.task
+
+      - name: Build exe
+        run: >
+          pyinstaller --noconfirm --windowed --name Veil
+          --add-data "models;models"
+          --add-data "app/builtin_filters;app/builtin_filters"
+          --collect-all mediapipe
+          --collect-all pyvirtualcam
+          --hidden-import pygrabber.dshow_graph
+          main.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Veil-windows
+          path: dist/Veil
