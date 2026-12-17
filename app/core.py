@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 
 
 def resource_dir():
@@ -119,7 +119,7 @@ DEFAULTS = {
     "mirror_preview": True,
     "mirror_output": False,
     "debug": False,
-    "vcam": False,
+    "vcam": True,
     "vcam_backend": "veil",     # veil | obs
     "hold_forever": True,
     "learning": True,
@@ -173,6 +173,10 @@ class Settings(dict):
                 self.update(json.load(f))
         except Exception:
             pass
+        if not self.get("_m_vcam8"):
+            # older versions switched the camera off after any error - turn it back on once
+            self["vcam"] = True
+            self["_m_vcam8"] = True
 
     def save(self):
         try:

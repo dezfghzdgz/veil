@@ -234,6 +234,7 @@ T = {
         "update_downloading": "Downloading update…",
         "track_hands": "Track hands & fingers",
         "track_hands_help": "For 3D avatars: palm rotation and every finger.\nCosts a bit of CPU.",
+        "vcam_busy": "Veil Camera is busy - close the other Veil (tray icon) - retrying…",
         "move_up": "Move up", "move_down": "Move down", "remove": "Remove", "toggle": "Show / hide",
     },
     "cs": {
@@ -471,6 +472,7 @@ T = {
         "update_downloading": "Stahuji aktualizaci…",
         "track_hands": "Sledovat ruce a prsty",
         "track_hands_help": "Pro 3D avatary: natočení dlaně a každý prst.\nStojí trochu výkonu.",
+        "vcam_busy": "Veil Camera je obsazená - zavři druhý Veil (ikona v liště) - zkouším znovu…",
         "move_up": "Nahoru", "move_down": "Dolů", "remove": "Odebrat", "toggle": "Zobrazit / skrýt",
     },
 }

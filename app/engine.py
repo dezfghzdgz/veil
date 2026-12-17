@@ -251,27 +251,64 @@ class Engine(QThread):
                 pass
         self.vcam = None
 
+    VCAM_SIZE = (1280, 720)   # fixed: Discord & co. break when a camera changes size while open
+
     def _vcam_sync(self, w, h, fps):
         want = bool(self.settings.get("vcam")) and not self.vcam_blocked
         if self._vcam_reset:
             self._vcam_reset = False
             self._close_vcam()
         if want and self.vcam is None:
+            now = time.monotonic()
+            if now < getattr(self, "_vcam_retry_at", 0):
+                return
             backend = self.settings.get("vcam_backend", "veil")
+            vw, vh = self.VCAM_SIZE
             try:
-                self.vcam = vcam.open_camera(backend, w, h, fps)
+                self.vcam = vcam.open_camera(backend, vw, vh, fps)
+                self._vcam_fails = 0
                 self.status.emit("ok", "vcam_on:" + self.vcam.device)
             except PermissionError:
                 self.vcam_blocked = True
                 self.status.emit("info", "vcam_register")
             except Exception as e:
-                self.vcam_blocked = True
+                # busy (old Veil still closing, second copy...) - keep trying quietly
+                self._vcam_fails = getattr(self, "_vcam_fails", 0) + 1
+                self._vcam_retry_at = now + 3.0
                 core.log("vcam failed", traceback.format_exc())
-                self.status.emit("error", f"vcam_fail:{backend}:{e}")
-        elif self.vcam is not None and (not want or self.vcam.width != w - w % 4 and self.vcam.width != w):
+                if self._vcam_fails == 1 or "not part of this build" in str(e):
+                    self.status.emit("error", f"vcam_fail:{backend}:{e}")
+                if "not part of this build" in str(e):
+                    self.vcam_blocked = True
+        elif self.vcam is not None and not want:
             self._close_vcam()
-            if not want:
-                self.status.emit("info", "vcam_off")
+            self.status.emit("info", "vcam_off")
+
+    def _vcam_frame(self, img):
+        """Fit any picture into the fixed camera size (crop to 16:9, no black bars)."""
+        vw, vh = self.VCAM_SIZE
+        h, w = img.shape[:2]
+        if (w, h) == (vw, vh):
+            return img
+        sc = max(vw / w, vh / h)
+        nw, nh = max(vw, int(round(w * sc))), max(vh, int(round(h * sc)))
+        r = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA if sc < 1 else cv2.INTER_LINEAR)
+        x, y = (nw - vw) // 2, (nh - vh) // 2
+        return r[y:y + vh, x:x + vw]
+
+    def _vcam_keepalive(self, text):
+        """No webcam picture right now - keep Discord's camera alive with a card."""
+        self._vcam_sync(*self.VCAM_SIZE, 30)
+        if self.vcam is None:
+            return
+        vw, vh = self.VCAM_SIZE
+        img = np.full((vh, vw, 3), (38, 30, 34), np.uint8)
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 1.1, 2)
+        cv2.putText(img, text, ((vw - tw) // 2, (vh + th) // 2), cv2.FONT_HERSHEY_DUPLEX, 1.1, (235, 235, 240), 2, cv2.LINE_AA)
+        try:
+            self.vcam.send(img)
+        except Exception:
+            self._close_vcam()
 
     @staticmethod
     def _hide_frame(out):
@@ -311,7 +348,7 @@ class Engine(QThread):
         self._vcam_sync(w, h, target_fps)
         if self.vcam is not None:
             try:
-                send = cv2.flip(out, 1) if s.get("mirror_output") else out
+                send = self._vcam_frame(cv2.flip(out, 1) if s.get("mirror_output") else out)
                 if self.hidden:
                     send = self._paused_text(send.copy())
                 if not self.pro:
@@ -320,8 +357,7 @@ class Engine(QThread):
             except Exception as e:
                 core.log("vcam send", traceback.format_exc())
                 self._close_vcam()
-                self.vcam_blocked = True
-                self.status.emit("error", f"vcam_fail:{s.get('vcam_backend', 'veil')}:{e}")
+                self._vcam_retry_at = time.monotonic() + 2.0
         prev = out
         if s.get("debug"):
             prev = out.copy()
@@ -415,7 +451,9 @@ class Engine(QThread):
                     ok, frame = cap.read()
                     if not ok or frame is None:
                         self.status.emit("error", "camera_lost")
-                        time.sleep(0.5)
+                        for _ in range(5):
+                            self._vcam_keepalive("VEIL  -  reconnecting camera")
+                            time.sleep(0.1)
                         self._reopen = True
                         continue
                     out_w, out_h = frame.shape[1], frame.shape[0]

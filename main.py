@@ -33,10 +33,32 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Veil.App")  # own taskbar icon
     except Exception:
         pass
+    # only one Veil at a time - a second copy would fight over "Veil Camera"
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
+    name = "Veil-single-" + (os.environ.get("USERNAME") or os.environ.get("USER") or "u")
+    probe = QLocalSocket()
+    probe.connectToServer(name)
+    if probe.waitForConnected(400):
+        probe.write(b"show")
+        probe.flush()
+        probe.waitForBytesWritten(400)
+        return 0
+    QLocalServer.removeServer(name)
+    server = QLocalServer()
+    server.listen(name)
     try:
         from app.ui import MainWindow
         w = MainWindow()
         w.show()
+
+        def _bring_up():
+            c = server.nextPendingConnection()
+            if c is not None:
+                c.close()
+            w.showNormal()
+            w.raise_()
+            w.activateWindow()
+        server.newConnection.connect(_bring_up)
     except Exception:
         core.log("startup failed", traceback.format_exc())
         QMessageBox.critical(None, "Veil", "Veil could not start.\n\nDetails are in:\n" + core.LOG_FILE)

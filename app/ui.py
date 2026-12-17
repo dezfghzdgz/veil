@@ -981,8 +981,10 @@ class MainWindow(QMainWindow):
                 self.sync_vcam_toggle()
         if key == "vcam_fail":
             backend, _, err = extra.partition(":")
-            self.settings["vcam"] = False
-            self.sync_vcam_toggle()
+            if "already used" in err:
+                # another Veil (or a stuck old one) holds the camera - we retry by ourselves
+                self.live.status_line.setText(tr("vcam_busy"))
+                return
             hint = tr("vcam_fail_obs") if backend == "obs" else tr("vcam_fail_veil")
             QMessageBox.warning(self, tr("vcam"), hint + "\n\n" + err)
         self.live.status_line.setText(text if kind != "ok" or key != "camera_ok" else "")
