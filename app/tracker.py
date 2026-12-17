@@ -227,6 +227,7 @@ class HeadTracker:
         self.hold_seconds = hold_seconds
         self.set_smoothing(smoothing)
         self.face = None
+        self.face_crop = None
         self.pose = None
         self._last_ts = -1
         self.learn = None
@@ -252,7 +253,7 @@ class HeadTracker:
         from mediapipe.tasks.python import BaseOptions, vision
         self._mp_image = __import__("mediapipe").Image
         self._mp_fmt = __import__("mediapipe").ImageFormat
-        self.face = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+        mk = lambda: vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=face_model),
             running_mode=vision.RunningMode.VIDEO,
             num_faces=1,
@@ -261,6 +262,12 @@ class HeadTracker:
             min_face_presence_confidence=0.45,
             min_tracking_confidence=0.45,
         ))
+        self.face = mk()
+        # second copy that looks at a sharp, full-resolution crop of your face
+        try:
+            self.face_crop = mk()
+        except Exception:
+            self.face_crop = None
         which = QUALITY.get(self.quality, QUALITY["max"])[0]
         pose_path = pose_full if (which == "full" or not pose_lite) else pose_lite
         if pose_path:
@@ -285,6 +292,9 @@ class HeadTracker:
 
     def reset(self):
         self.state = HeadState()
+        self._face_box = None
+        self._pts_f = None
+        self._bl_f = None
         self.raw_rvec = None
         self.raw_tvec = None
         self.vel_t = np.zeros(3)
@@ -301,7 +311,7 @@ class HeadTracker:
             f.reset()
 
     def close(self):
-        for d in (self.face, self.pose, self.hands):
+        for d in (self.face, self.pose, self.hands, getattr(self, "face_crop", None)):
             try:
                 d and d.close()
             except Exception:
@@ -353,6 +363,91 @@ class HeadTracker:
                 out[side] = {"img": img, "world": world}
         return out
 
+    CROP = 384
+
+    def _detect_crop(self, ts_ms, w, h):
+        """Run the face mesh on a square crop of the FULL-resolution frame around
+        last frame's face: ~3-4x more pixels on the face than the small frame,
+        so the points are sharper and calmer. None = use the normal path."""
+        full = getattr(self, "_full", None)
+        box = getattr(self, "_face_box", None)
+        if self.face_crop is None or full is None or box is None:
+            return None
+        kf = full.shape[1] / w
+        x0, y0, x1, y1 = box
+        side = max(x1 - x0, y1 - y0) * 1.9 * kf
+        if side < 24:
+            return None
+        cx, cy = (x0 + x1) / 2 * kf, (y0 + y1) / 2 * kf
+        sc = self.CROP / side
+        M = np.array([[sc, 0, self.CROP / 2 - cx * sc], [0, sc, self.CROP / 2 - cy * sc]])
+        crop = cv2.warpAffine(full, M, (self.CROP, self.CROP), flags=cv2.INTER_AREA if sc < 1 else cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_REPLICATE)
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        try:
+            fr = self.face_crop.detect_for_video(self._mp_image(image_format=self._mp_fmt.SRGB, data=rgb), ts_ms)
+        except Exception:
+            return None
+        if not fr.face_landmarks:
+            return None
+        lm = fr.face_landmarks[0]
+        u = np.array([(p.x * self.CROP, p.y * self.CROP, p.z * self.CROP) for p in lm], dtype=np.float64)
+        pts = np.empty_like(u)
+        pts[:, 0] = ((u[:, 0] - self.CROP / 2) / sc + cx) / kf
+        pts[:, 1] = ((u[:, 1] - self.CROP / 2) / sc + cy) / kf
+        pts[:, 2] = u[:, 2] / sc / kf
+        # face must stay inside the crop - otherwise let the full-frame detector re-find it
+        if u[:, :2].min() < 2 or u[:, :2].max() > self.CROP - 2:
+            return None
+        self._last_blend = ({c.category_name: float(c.score) for c in fr.face_blendshapes[0]}
+                            if getattr(fr, "face_blendshapes", None) else None)
+        return pts
+
+    def _smooth_face(self, pts, t):
+        """One-Euro filter per point: strong when still (no jitter), almost none
+        when the point moves fast (blinks, mouth, quick turns)."""
+        prev = getattr(self, "_pts_f", None)
+        if prev is None or prev[0].shape != pts.shape or t - prev[2] > 0.3:
+            self._pts_f = (pts.copy(), np.full(len(pts), 0.6), t)
+            return pts
+        x, sig, t0 = prev
+        dt = max(1e-3, t - t0)
+        # whole head moving (turns, steps): follow it at once, smooth only the wobble on top
+        shift = np.median(pts[:, :2] - x[:, :2], axis=0)
+        base = x.copy()
+        base[:, :2] += shift
+        d = np.linalg.norm(pts[:, :2] - base[:, :2], axis=1)
+        # learn how big the normal jitter is, then: small moves = jitter (smooth hard),
+        # moves well above it = real (blink, mouth) -> follow instantly
+        sig = sig * 0.97 + np.minimum(d, 3 * max(float(np.median(sig)), 0.3)) * 0.03
+        s_ = np.maximum(sig, 0.3)
+        a_min = 1 / (1 + 1 / (2 * np.pi * 1.2 * dt))
+        wgt = np.clip((d - 1.2 * s_) / (2.5 * s_), 0, 1)
+        a = (a_min + (1 - a_min) * wgt)[:, None]
+        out = base + a * (pts - base)
+        dx = sig
+        self._pts_f = (out, dx, t)
+        return out
+
+    def _smooth_blend(self, b, t):
+        if not b:
+            return b
+        prev = getattr(self, "_bl_f", None)
+        if prev is None or t - prev[1] > 0.3:
+            self._bl_f = (dict(b), t)
+            return b
+        old, t0 = prev
+        dt = max(1e-3, t - t0)
+        out = {}
+        for k, v in b.items():
+            o = old.get(k, v)
+            fast = k.startswith(("eyeBlink", "jaw", "mouthClose"))
+            cut = (6.0 if fast else 3.0) + 40.0 * abs(v - o)
+            a = 1 / (1 + 1 / (2 * np.pi * cut * dt))
+            out[k] = o + a * (v - o)
+        self._bl_f = (out, t)
+        return out
+
     def _detect(self, frame_bgr, ts_ms):
         """Face mesh and body model run at the same time (two threads)."""
         h, w = frame_bgr.shape[:2]
@@ -375,15 +470,27 @@ class HeadTracker:
         if self.hands is not None and self.want_hands:
             hfut = self._pool.submit(self.hands.detect_for_video, img, ts_ms)
 
-        fr = self.face.detect_for_video(img, ts_ms)
-        if fr.face_landmarks:
-            lm = fr.face_landmarks[0]
-            face_pts = np.array([(p.x * w, p.y * h, p.z * w) for p in lm], dtype=np.float64)
-            self._last_blend = ({c.category_name: float(c.score) for c in fr.face_blendshapes[0]}
-                                if getattr(fr, "face_blendshapes", None) else None)
+        fr = None
+        face_pts = self._detect_crop(ts_ms, w, h)
+        if face_pts is None:
+            fr = self.face.detect_for_video(img, ts_ms)
+            if fr.face_landmarks:
+                lm = fr.face_landmarks[0]
+                face_pts = np.array([(p.x * w, p.y * h, p.z * w) for p in lm], dtype=np.float64)
+                self._last_blend = ({c.category_name: float(c.score) for c in fr.face_blendshapes[0]}
+                                    if getattr(fr, "face_blendshapes", None) else None)
+        if face_pts is not None:
+            face_pts = self._smooth_face(face_pts, ts_ms / 1000.0)
+            self._last_blend = self._smooth_blend(self._last_blend, ts_ms / 1000.0)
             face_kp = {k: face_pts[list(idx), :2].mean(axis=0) for k, idx in FACE_IDX.items()}
+            # where to cut the sharp crop next frame
+            x0, y0 = face_pts[:, :2].min(0)
+            x1, y1 = face_pts[:, :2].max(0)
+            self._face_box = (x0, y0, x1, y1)
         else:
             self._last_blend = None
+            self._face_box = None
+            self._pts_f = None
         self._had_face = face_kp is not None
 
         if fut is not None:
@@ -396,7 +503,9 @@ class HeadTracker:
         return face_kp, face_pts, pose_kp
 
     # ---------------------------------------------------------------- update
-    def update(self, frame_bgr, ts_ms: int | None = None) -> HeadState:
+    def update(self, frame_bgr, ts_ms: int | None = None, full=None) -> HeadState:
+        """full: the same frame at full resolution (sharper face crop)."""
+        self._full = full
         h, w = frame_bgr.shape[:2]
         if self.K is None or self.K[0, 2] * 2 != w:
             self.K = camera_matrix(w, h)

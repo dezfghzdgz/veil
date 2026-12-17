@@ -473,7 +473,7 @@ class Engine(QThread):
                     tracker.want_body = full
                     tracker.want_hands = full and bool(s.get("track_hands", True))
                     t1 = time.perf_counter()
-                    st = scale_state(copy.copy(tracker.update(small)), 1.0 / k)
+                    st = scale_state(copy.copy(tracker.update(small, full=frame)), 1.0 / k)
                     self.t_track = (time.perf_counter() - t1) * 1000
                     st.seg = None
                     if seg_needed and paths.get("seg"):

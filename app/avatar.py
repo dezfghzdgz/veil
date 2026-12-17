@@ -92,6 +92,26 @@ class ExprCalib:
             e["blinkRight"] = max(e["blinkRight"], float(np.clip((0.45 - orr) / 0.35, 0, 1)))
             e["aa"] = max(e["aa"], self.norm("mar", mar, 0.25, 0.02, 0.5) ** 0.9)
             e["happy"] = max(e["happy"], float(np.clip((self.norm("wide", wide, 0.06, 0.36, 0.46) - 0.35) / 0.55, 0, 1)))
+        # eyes: where the irises really are (more precise than the blendshape guess)
+        if face3 is not None and len(face3) >= 478:
+            P = face3[:, :2]
+            gx, gy = [], []
+            for iris, a, c, up, dn in ((468, 33, 133, 159, 145), (473, 263, 362, 386, 374)):
+                ax = P[c] - P[a]
+                L = float(np.linalg.norm(ax)) + 1e-6
+                u = ax / L
+                rel = P[iris] - (P[a] + P[c]) / 2
+                gx.append(float(rel @ u) / L)
+                gy.append(float((P[iris] - (P[up] + P[dn]) / 2) @ np.array([-u[1], u[0]])) / L)
+            # person's left/right eye axes point opposite ways -> flip the second one
+            x = (gx[0] - gx[1]) / 2
+            y = (gy[0] - gy[1]) / 2
+            cx = self.lo.get("gx0", x) * 0.995 + x * 0.005     # learn your "looking straight" point
+            cy = self.lo.get("gy0", y) * 0.995 + y * 0.005
+            self.lo["gx0"], self.lo["gy0"] = cx, cy
+            if max(e.get("blinkLeft", 0), e.get("blinkRight", 0)) < 0.5:
+                e["_look_x"] = float(np.clip((x - cx) / 0.18, -1, 1))
+                e["_look_y"] = float(np.clip(-(y - cy) / 0.08, -1, 1))
         # laughing = mouth open + smiling at once
         e["happy"] = max(e["happy"], min(e["aa"], e["happy"] + 0.3) if e["happy"] > 0.3 else 0.0)
         # avoid blinking while smiling hard squints both eyes on some models: keep it natural

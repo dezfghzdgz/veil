@@ -1078,15 +1078,34 @@ HAND_LINES = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5
               (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (0, 17), (17, 18), (18, 19), (19, 20)]
 
 
+FACE_LOOPS = [
+    (10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149,
+     150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109),                          # face
+    (33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7),               # eye
+    (263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 380, 374, 373, 390, 249),            # eye
+    (61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146),  # outer lips
+    (78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95),   # inner lips
+    (70, 63, 105, 66, 107, 55, 65, 52, 53, 46), (300, 293, 334, 296, 336, 285, 295, 282, 283, 276),  # brows
+]
+
+
 def draw_debug(img, st: HeadState):
     """Everything the tracker sees: face mesh, whole-body skeleton, both hands.
     Full dots = seen, rings = guessed (hidden or outside the picture)."""
     h, w = img.shape[:2]
     th = max(1, int(round(w / 640)))
-    # face mesh
+    # face mesh: all points + outlines of eyes, brows, lips, face and the irises
     if st.face_all is not None:
-        for x, y in st.face_all[::2]:
-            cv2.circle(img, (int(x), int(y)), th, (120, 235, 150), -1)
+        F = st.face_all
+        for x, y in F[:468]:
+            cv2.circle(img, (int(x), int(y)), th, (110, 210, 140), -1)
+        for loop in FACE_LOOPS:
+            pts = np.round(F[list(loop)]).astype(np.int32)
+            cv2.polylines(img, [pts], True, (150, 255, 180), th, cv2.LINE_AA)
+        if len(F) >= 478:
+            for c, r in ((468, (469, 471)), (473, (474, 476))):
+                rad = max(2, int(np.linalg.norm(F[r[0]] - F[r[1]]) / 2))
+                cv2.circle(img, (int(F[c][0]), int(F[c][1])), rad, (255, 230, 90), th, cv2.LINE_AA)
     # body skeleton
     if st.pose_all is not None:
         P = st.pose_all
