@@ -187,6 +187,24 @@ class ParamEditor(QWidget):
                 btn.clicked.connect(pick)
                 row.addWidget(btn)
                 lay.addLayout(row)
+            elif kind == "file":
+                row = QHBoxLayout()
+                row.addWidget(label(tr(lk)))
+                row.addStretch()
+                fb = QPushButton(os.path.basename(val) if val else tr("choose_file"))
+                fb.setMaximumWidth(180)
+
+                def pickf(_=False, b=fb, k=key):
+                    f, _x = QFileDialog.getOpenFileName(self, tr(lk), "", tr("media_files") + " (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.mp4 *.mov *.webm *.mkv *.avi)")
+                    if f:
+                        self.layer.params[k] = f
+                        if k == "bg_file":
+                            self.layer.params["background"] = "image"
+                        b.setText(os.path.basename(f))
+                        self.changed.emit()
+                fb.clicked.connect(pickf)
+                row.addWidget(fb)
+                lay.addLayout(row)
             elif kind.startswith("choice:"):
                 opts = kind.split(":", 1)[1].split(",")
                 row = QHBoxLayout()

@@ -187,6 +187,7 @@ class HeadState:
     body: dict | None = None      # body-model 3D points (metres, camera axes)
     hands: dict | None = None     # {"l"/"r": {"img": 21x2 px, "world": 21x3 m}}
     pose_all: np.ndarray | None = None   # 33 x (x px, y px, visibility) - overlay only
+    facing: str = "none"                 # front | side | back | none
     face_all: np.ndarray | None = None   # face mesh points even when the head pose came from the body
     locked: bool = False          # True only when face or body actually sees the head this frame
     seg: np.ndarray | None = None # person mask 0..255 (uint8), set by the engine when needed
@@ -371,6 +372,8 @@ class HeadTracker:
         so the points are sharper and calmer. None = use the normal path."""
         full = getattr(self, "_full", None)
         box = getattr(self, "_face_box", None)
+        if box is None:
+            box = self._predicted_face_box(w, h)
         if self.face_crop is None or full is None or box is None:
             return None
         kf = full.shape[1] / w
@@ -402,6 +405,28 @@ class HeadTracker:
         self._last_blend = ({c.category_name: float(c.score) for c in fr.face_blendshapes[0]}
                             if getattr(fr, "face_blendshapes", None) else None)
         return pts
+
+    def _predicted_face_box(self, w, h):
+        """Face not seen: where WILL it appear? Take the head position we still
+        know from the body (also when you stand with your back to the camera)
+        and look exactly there, so the face is caught the moment you turn."""
+        st = self.state
+        if not st.ok or st.K is None:
+            return None
+        self._pred_n = getattr(self, "_pred_n", 0) + 1
+        if abs(st.yaw_deg) > 120 and self._pred_n % 2:
+            return None            # back to camera: check every 2nd frame
+        try:
+            P = st.project([(-7.5, -2, -3), (7.5, -2, -3), (0, -11, -4), (0, 9, -7), (0, -2, -11)])
+        except Exception:
+            return None
+        if not np.isfinite(P).all():
+            return None
+        x0, y0 = P.min(0)
+        x1, y1 = P.max(0)
+        if x1 < 0 or y1 < 0 or x0 > w or y0 > h or x1 - x0 < 6:
+            return None
+        return (x0, y0, x1, y1)
 
     def _smooth_face(self, pts, t):
         """One-Euro filter per point: strong when still (no jitter), almost none
@@ -818,6 +843,9 @@ class HeadTracker:
             except Exception:
                 st.body = pose_world
         st.pose_all = getattr(self, "_pose_all", None) if pose_kp else None
+        if st.ok:
+            ay = abs(st.yaw_deg)
+            st.facing = "front" if ay < 55 else ("side" if ay < 125 else "back")
         st.face_all = None if face_pts is None else np.asarray(face_pts)[:, :2]
         hands = getattr(self, "_last_hands", None)
         if hands is not None:

@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.8.2"
+VERSION = "0.9.0"
 
 
 def resource_dir():
@@ -173,6 +173,14 @@ class Settings(dict):
                 self.update(json.load(f))
         except Exception:
             pass
+        if not self.get("_m_bg3d"):
+            # avatars get the new 3D backgrounds by default
+            for d in self.get("layers", []) or []:
+                pr = d.get("params") if isinstance(d, dict) else None
+                if isinstance(pr, dict) and "model" in pr and pr.get("background", "blur") == "blur":
+                    pr["background"] = "scene3d"
+                    pr.setdefault("scene", "neon")
+            self["_m_bg3d"] = True
         if not self.get("_m_vcam8"):
             # older versions switched the camera off after any error - turn it back on once
             self["vcam"] = True

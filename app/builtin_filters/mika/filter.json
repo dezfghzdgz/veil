@@ -9,9 +9,11 @@
   "params": {
     "model": "model.vrm",
     "framing": "auto",
-    "background": "blur",
+    "background": "scene3d",
     "bg_color": "#1b1530",
     "follow": true,
-    "size": 1.0
+    "size": 1.0,
+    "scene": "neon",
+    "bg_file": ""
   }
 }

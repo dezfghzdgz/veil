@@ -92,7 +92,9 @@ TYPE_PARAMS = {
     ],
     "avatar": [
         ("framing", "p_framing", "choice:auto,bust,full", 0, 0),
-        ("background", "p_background", "choice:blur,room,color,green", 0, 0),
+        ("background", "p_background", "choice:scene3d,blur,room,image,color,green", 0, 0),
+        ("scene", "p_scene", "choice:neon,studio,sunset,space,city", 0, 0),
+        ("bg_file", "p_bg_file", "file", 0, 0),
         ("bg_color", "p_color", "color", 0, 0),
         ("follow", "p_follow", "bool", 0, 1),
         ("size", "p_size", "float", 0.5, 2.0),
@@ -129,7 +131,7 @@ DEFAULT_PARAMS = {
     "stickers": {"size": 1.0},
     "model3d": {"model": "model.glb", "anchor": "head_top", "size": 1.0, "offset_y": 0.0, "offset_z": 0.0,
                 "rot_x": 0.0, "occlude": True},
-    "avatar": {"framing": "auto", "model": "model.vrm", "background": "blur", "bg_color": "#1b1530", "follow": True, "size": 1.0},
+    "avatar": {"framing": "auto", "model": "model.vrm", "background": "scene3d", "scene": "neon", "bg_file": "", "bg_color": "#1b1530", "follow": True, "size": 1.0},
     "bg_blur": {"strength": 0.7},
     "bg_color": {"color": "#0b0d1a", "grid": True, "edge_glow": 0.6, "glow_color": "#ff2bd6"},
     "bg_image": {"dim": 0.0},
@@ -890,8 +892,31 @@ class Renderer:
         if rk < 1.0:
             img = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR)
         # background: you are never visible behind the avatar
-        bg_mode = p.get("background", "blur")
-        if bg_mode == "room" and st.seg is not None:
+        bg_mode = p.get("background", "scene3d")
+        bg = None
+        if bg_mode == "scene3d":
+            try:
+                if getattr(self, "_scene", None) is None:
+                    from .scene3d import Scene3D
+                    self._scene = Scene3D()
+                cam = (0.0, 0.0)
+                if st.ok:
+                    c = st.project([(0, 0, 0)])[0]
+                    if np.isfinite(c).all():
+                        cam = ((c[0] / w - 0.5) * 2.0, (c[1] / h - 0.45) * 2.0)
+                sw, sh = int(w * rk) // 2 * 2, int(h * rk) // 2 * 2
+                bg = self._scene.render(sw, sh, p.get("scene", "neon"), cam, t)
+                if (sw, sh) != (w, h):
+                    bg = cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
+            except Exception:
+                from . import core
+                core.log("scene3d", __import__("traceback").format_exc())
+                bg = None
+        elif bg_mode == "image":
+            bg = self._bg_from_file(p.get("bg_file", ""), w, h, t)
+        if bg is not None:
+            pass
+        elif bg_mode == "room" and st.seg is not None:
             sm = cv2.resize(out, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
             m = cv2.resize(st.seg, (w // 4, h // 4))
             m = cv2.dilate((m > 60).astype(np.uint8) * 255, np.ones((9, 9), np.uint8))
@@ -932,6 +957,35 @@ class Renderer:
             img = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
         al = (img[..., 3:4].astype(np.float32) / 255.0) * a
         out[:] = (bg.astype(np.float32) * (1 - al) + img[..., :3].astype(np.float32) * al).astype(np.uint8)
+
+    def _bg_from_file(self, path, w, h, t):
+        """Your own picture or looping video as the background."""
+        if not path or not os.path.isfile(path):
+            return None
+        cache = getattr(self, "_bgfile", None)
+        if cache is None or cache[0] != path:
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".mp4", ".mov", ".webm", ".avi", ".mkv", ".gif"):
+                cache = (path, cv2.VideoCapture(path), None)
+            else:
+                img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+                cache = (path, None, img)
+            self._bgfile = cache
+        _, cap, img = cache
+        if cap is not None:
+            ok, img = cap.read()
+            if not ok:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ok, img = cap.read()
+            if not ok:
+                return None
+        if img is None:
+            return None
+        ih, iw = img.shape[:2]
+        sc = max(w / iw, h / ih)
+        r = cv2.resize(img, (int(iw * sc + 1), int(ih * sc + 1)), interpolation=cv2.INTER_AREA)
+        y0, x0 = (r.shape[0] - h) // 2, (r.shape[1] - w) // 2
+        return r[y0:y0 + h, x0:x0 + w]
 
     # -------------------------------------------------------- background
     @staticmethod
@@ -1130,6 +1184,15 @@ def draw_debug(img, st: HeadState):
             cv2.circle(img, (int(x), int(y)), 3 * th, (255, 255, 255), -1, cv2.LINE_AA)
     if not st.ok:
         return
+    # compass (seen from above): which way your head points - green front, yellow side, red back
+    cx, cy, r = 46 * th, h - 46 * th, 32 * th
+    fcol = {"front": (90, 230, 120), "side": (60, 200, 255), "back": (80, 80, 255)}.get(st.facing, (160, 160, 160))
+    cv2.circle(img, (cx, cy), r, (30, 30, 30), -1, cv2.LINE_AA)
+    cv2.circle(img, (cx, cy), r, fcol, th, cv2.LINE_AA)
+    cv2.circle(img, (cx, cy - r + 4 * th), 3 * th, (200, 200, 200), -1, cv2.LINE_AA)     # camera
+    yaw = math.radians(st.yaw_deg)
+    tip = (int(cx + math.sin(yaw) * r * 0.8), int(cy - math.cos(yaw) * r * 0.8))
+    cv2.arrowedLine(img, (cx, cy), tip, fcol, 2 * th, cv2.LINE_AA, tipLength=0.35)
     col = {"face": (90, 230, 120), "body": (60, 190, 255), "flow": (255, 180, 60), "hold": (160, 160, 160)}.get(st.source, (200, 200, 200))
     o = st.project([(0, 0, 0), (6, 0, 0), (0, -6, 0), (0, 0, -12)])
     o = np.round(o).astype(int)
