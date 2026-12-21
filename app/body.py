@@ -72,11 +72,12 @@ class _Euro:
 
 
 class BodySolver:
-    def __init__(self):
+    def __init__(self, bones=None):
+        self.fixed = dict(bones or {})  # measured in the calibration
         self.reset()
 
     def reset(self):
-        self.L = {}                    # learned bone lengths (m)
+        self.L = dict(self.fixed)      # learned bone lengths (m)
         self.s = None                  # metres per pixel
         self.held = {}                 # chain -> (dir in torso frame, time last seen)
         self.sign = {}                 # chain -> last depth sign
@@ -129,8 +130,9 @@ class BodySolver:
             if conf.get(a, 0) > 0.75 and conf.get(b, 0) > 0.75:
                 key = (a.split("_")[0], b.split("_")[0])
                 l = float(np.linalg.norm(world[b] - world[a]))
+                rate = 0.001 if key in self.fixed else 0.01
                 if 0.03 < l < 0.7:
-                    self.L[key] = l if key not in self.L else self.L[key] * 0.99 + l * 0.01
+                    self.L[key] = l if key not in self.L else self.L[key] * (1 - rate) + l * rate
 
         out = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in world.items()}
         est = set()

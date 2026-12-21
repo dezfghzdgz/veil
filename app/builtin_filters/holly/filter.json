@@ -1,0 +1,19 @@
+{
+  "id": "holly",
+  "name": "Holly (3D avatar)",
+  "type": "avatar",
+  "author": "Veil",
+  "tags": [
+    "avatar"
+  ],
+  "params": {
+    "model": "model.vrm",
+    "framing": "full",
+    "background": "scene3d",
+    "bg_color": "#1b1530",
+    "follow": true,
+    "size": 1.0,
+    "scene": "studio",
+    "bg_file": ""
+  }
+}

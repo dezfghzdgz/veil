@@ -678,6 +678,10 @@ class SettingsPage(QWidget):
         self._row(trk, tr("debug"), self._check("debug"), tr("debug_help"))
         self._row(trk, tr("track_hands"), self._check("track_hands"), tr("track_hands_help"))
         lr = self.win.engine.learner
+        cb = QPushButton(tr("cal_again") if lr.profile.done else tr("cal_start"))
+        cb.setObjectName("primary")
+        cb.clicked.connect(win.calibrate)
+        self._row(trk, tr("cal_title"), cb, tr("cal_help"))
         self._row(trk, tr("learning"), self._check("learning", rebuild=True), tr("learning_help"))
         ls = QHBoxLayout()
         ls.addWidget(label(tr("learned").format(f=lr.n_face, b=lr.n_body), "muted"))
@@ -988,6 +992,8 @@ class MainWindow(QMainWindow):
     def on_status(self, kind, msg):
         key, _, extra = msg.partition(":")
         text = tr(key)
+        if key == "camera_ok":
+            QTimer.singleShot(2500, self.offer_calibration)
         if key == "vcam_on":
             text = f"{tr('vcam')}: {extra}"
             self.vcam_note.setText(extra)
@@ -1250,6 +1256,20 @@ class MainWindow(QMainWindow):
         FirstRun(self).exec()
         set_lang(self.settings.get("language", "en"))
         self.build_ui()
+        QTimer.singleShot(1200, self.offer_calibration)
+
+    def calibrate(self):
+        from .ui_calib import CalibDialog
+        self.settings["calib_asked"] = True
+        self.settings.save()
+        CalibDialog(self).exec()
+
+    def offer_calibration(self):
+        """Once, when the camera runs and nobody has calibrated yet."""
+        if (self.settings.get("calib_asked") or not self.settings.get("onboarded") or self.engine.learner.profile.done
+                or self.engine.demo or QApplication.activeModalWidget() is not None or not self.isVisible()):
+            return
+        self.calibrate()
 
     def show_pro(self):
         self.go(4)

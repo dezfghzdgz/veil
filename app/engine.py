@@ -217,6 +217,7 @@ class Engine(QThread):
         self.renderer = Renderer()
         self.learner = Learner()
         self.renderer.learn = self.learner
+        self.calib = None              # running calibrate.Session
         self.adjust = Adjust()
         self.framing = Framing()
         self.vcam = None
@@ -468,13 +469,16 @@ class Engine(QThread):
                     tw = int(s.get("track_width", 640))
                     k = min(1.0, tw / w)
                     small = cv2.resize(frame, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA) if k < 0.99 else frame
-                    full = has_avatar(layers) or bool(s.get("debug"))
+                    full = has_avatar(layers) or bool(s.get("debug")) or self.calib is not None
                     tracker.pose_every = 1 if full else int(s.get("pose_every", 2))
                     tracker.want_body = full
                     tracker.want_hands = full and bool(s.get("track_hands", True))
                     t1 = time.perf_counter()
                     st = scale_state(copy.copy(tracker.update(small, full=frame)), 1.0 / k)
                     self.t_track = (time.perf_counter() - t1) * 1000
+                    cal = self.calib
+                    if cal is not None:
+                        cal.feed(st)
                     st.seg = None
                     if seg_needed and paths.get("seg"):
                         try:

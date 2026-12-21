@@ -1,0 +1,5 @@
+Holly: original design by Veil, built on the model below (modified).
+
+Model: VRM1_Constraint_Twist_Sample (c) 2022 pixiv Inc.
+Licence: VRM Public License 1.0 - https://vrm.dev/licenses/1.0/
+Redistribution and modification allowed, commercial use allowed, avatar use: everyone. Credit not required.

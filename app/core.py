@@ -7,7 +7,7 @@ import sys
 import urllib.request
 
 APP_NAME = "Veil"
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 
 def resource_dir():

@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from . import core
+from .calibrate import Profile
 
 PATH = os.path.join(core.data_dir(), "learned.json")
 
@@ -42,6 +43,7 @@ class Learner:
         self.k_up = 0.48
         self.k_side = 0.0
         self.n_body = 0
+        self.profile = Profile()
         self._last_save = time.time()
         try:
             with open(PATH, "r", encoding="utf-8") as f:
@@ -52,6 +54,7 @@ class Learner:
             self.k_up = float(d.get("k_up", 0.48))
             self.k_side = float(d.get("k_side", 0.0))
             self.n_body = int(d.get("n_body", 0))
+            self.profile = Profile(d.get("profile"))
         except Exception:
             pass
 
@@ -115,6 +118,7 @@ class Learner:
         self._last_save = time.time()
         try:
             d = {"n_face": self.n_face, "k_up": self.k_up, "k_side": self.k_side, "n_body": self.n_body,
+                 "profile": self.profile.to_dict(),
                  "template": self.template.round(5).tolist() if self.template is not None else None}
             tmp = PATH + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -125,6 +129,7 @@ class Learner:
 
     def reset(self):
         self.template, self.n_face, self.k_up, self.k_side, self.n_body = None, 0, 0.48, 0.0, 0
+        self.profile = Profile()
         try:
             os.remove(PATH)
         except OSError:

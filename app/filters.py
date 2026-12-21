@@ -879,8 +879,10 @@ class Renderer:
         h, w = out.shape[:2]
         av = self._avatar_for(L.fdef)
         R = cv2.Rodrigues(st.rvec.reshape(3, 1))[0] if st.ok else None
+        if self.learn is not None:
+            av.set_profile(self.learn.profile)
         av.drive(R, st.blend if st.ok else None, st.body, t=t, hands=st.hands,
-                 face3=st.face_pts3 if st.ok else None)
+                 face3=(st.face_expr if st.face_expr is not None else st.face_pts3) if st.ok else None)
         # render the avatar at most ~960 px wide and scale up (fast at 1080p)
         rk = min(1.0, 960.0 / w)
         fr = p.get("framing", "auto")
@@ -937,7 +939,17 @@ class Renderer:
         # place the avatar where your head is (or centred)
         M = np.float32([[1, 0, 0], [0, 1, 0]])
         size = float(p.get("size", 1.0))
-        if p.get("follow", True) and st.ok:
+        if fr == "full":
+            # whole figure always stays in the picture: walk left/right with you, never zoom in
+            x = 0.0
+            if p.get("follow", True) and st.ok:
+                c = st.project([(0, 0, 0)])[0]
+                if np.isfinite(c).all():
+                    x = float(np.clip(c[0] / w - 0.5, -0.4, 0.4)) * w * 0.8
+            self._av_x = getattr(self, "_av_x", x) * 0.75 + x * 0.25
+            self._av_place = None
+            M = np.float32([[size, 0, w / 2 * (1 - size) + self._av_x], [0, size, h * 0.98 * (1 - size)]])
+        elif p.get("follow", True) and st.ok:
             hs = av.head_screen(w, h)
             up = st.project([(0, -1.0, -2.0)])[0]
             top = st.project([(0, -17.0, -2.0)])[0]

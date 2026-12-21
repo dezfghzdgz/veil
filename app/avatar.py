@@ -26,96 +26,7 @@ NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 NORM_MAX = {np.int8: 127.0, np.uint8: 255.0, np.int16: 32767.0, np.uint16: 65535.0}
 
 # MediaPipe blendshapes -> VRM expressions
-def map_expressions(b):
-    g = lambda k: float(b.get(k, 0.0))
-    smile = (g("mouthSmileLeft") + g("mouthSmileRight")) / 2
-    frown = (g("mouthFrownLeft") + g("mouthFrownRight")) / 2
-    brow_down = (g("browDownLeft") + g("browDownRight")) / 2
-    wide = (g("eyeWideLeft") + g("eyeWideRight")) / 2
-    jaw = g("jawOpen")
-    e = {
-        "blinkLeft": np.clip((g("eyeBlinkLeft") - 0.15) / 0.55, 0, 1),
-        "blinkRight": np.clip((g("eyeBlinkRight") - 0.15) / 0.55, 0, 1),
-        "aa": np.clip(jaw * 1.6 - g("mouthFunnel") * 0.5, 0, 1),
-        "oh": np.clip(g("mouthFunnel") * 1.6, 0, 1),
-        "ou": np.clip(g("mouthPucker") * 1.4, 0, 1),
-        "ee": np.clip((g("mouthStretchLeft") + g("mouthStretchRight")) * 1.2, 0, 1),
-        "ih": np.clip(smile * 0.6 * (1 - jaw), 0, 1),
-        "happy": np.clip((smile - 0.25) * 1.6, 0, 1),
-        "angry": np.clip((brow_down - 0.2) * 1.8, 0, 1),
-        "sad": np.clip((frown - 0.15) * 2.0, 0, 1),
-        "surprised": np.clip((g("browInnerUp") * 0.6 + wide) - 0.35, 0, 1),
-    }
-    # eyes look direction (person's left = avatar's left)
-    e["_look_x"] = (g("eyeLookOutLeft") - g("eyeLookInLeft") + g("eyeLookInRight") - g("eyeLookOutRight")) / 2
-    e["_look_y"] = ((g("eyeLookUpLeft") + g("eyeLookUpRight")) - (g("eyeLookDownLeft") + g("eyeLookDownRight"))) / 2
-    return e
-
-
-class ExprCalib:
-    """Learns the range of YOUR face (how far you open the mouth, how wide you
-    smile, how open your eyes are) and maps it to 0..1. Uses the face
-    blendshapes AND the geometry of the face mesh, whichever is stronger."""
-
-    def __init__(self):
-        self.lo, self.hi = {}, {}
-
-    def norm(self, k, v, min_range=0.25, lo0=0.0, hi0=None):
-        lo = self.lo.get(k, lo0)
-        hi = self.hi.get(k, lo0 + min_range if hi0 is None else hi0)
-        # neutral: slowly follows the lowest values; max: remembers peaks, slowly forgets
-        lo = lo + (v - lo) * (0.02 if v < lo + 0.05 else 0.003)
-        hi = max(hi * 0.9995 + lo * 0.0005, v)
-        self.lo[k], self.hi[k] = lo, hi
-        return float(np.clip((v - lo) / max(hi - lo, min_range), 0, 1))
-
-    def __call__(self, blend, face3):
-        e = map_expressions(blend or {})
-        b = blend or {}
-        if b:
-            e["blinkLeft"] = max(e["blinkLeft"], self.norm("bl", b.get("eyeBlinkLeft", 0)) ** 1.5)
-            e["blinkRight"] = max(e["blinkRight"], self.norm("br", b.get("eyeBlinkRight", 0)) ** 1.5)
-            e["aa"] = max(e["aa"], self.norm("jaw", b.get("jawOpen", 0), 0.3))
-            sm = (b.get("mouthSmileLeft", 0) + b.get("mouthSmileRight", 0)) / 2
-            e["happy"] = max(e["happy"], float(np.clip((self.norm("smile", sm, 0.3) - 0.2) / 0.8, 0, 1)))
-        if face3 is not None and len(face3) >= 468:
-            P = face3[:, :2]
-            d = lambda a, c: float(np.linalg.norm(P[a] - P[c]))
-            ear_l = d(386, 374) / max(d(263, 362), 1e-6)   # eye openness (person's left)
-            ear_r = d(159, 145) / max(d(33, 133), 1e-6)
-            mar = d(13, 14) / max(d(61, 291), 1e-6)         # mouth openness
-            wide = d(61, 291) / max(d(234, 454), 1e-6)      # smile width
-            # eyes: 1 = closed
-            ol = self.norm("ear_l", ear_l, 0.08, 0.12, 0.28)
-            orr = self.norm("ear_r", ear_r, 0.08, 0.12, 0.28)
-            e["blinkLeft"] = max(e["blinkLeft"], float(np.clip((0.45 - ol) / 0.35, 0, 1)))
-            e["blinkRight"] = max(e["blinkRight"], float(np.clip((0.45 - orr) / 0.35, 0, 1)))
-            e["aa"] = max(e["aa"], self.norm("mar", mar, 0.25, 0.02, 0.5) ** 0.9)
-            e["happy"] = max(e["happy"], float(np.clip((self.norm("wide", wide, 0.06, 0.36, 0.46) - 0.35) / 0.55, 0, 1)))
-        # eyes: where the irises really are (more precise than the blendshape guess)
-        if face3 is not None and len(face3) >= 478:
-            P = face3[:, :2]
-            gx, gy = [], []
-            for iris, a, c, up, dn in ((468, 33, 133, 159, 145), (473, 263, 362, 386, 374)):
-                ax = P[c] - P[a]
-                L = float(np.linalg.norm(ax)) + 1e-6
-                u = ax / L
-                rel = P[iris] - (P[a] + P[c]) / 2
-                gx.append(float(rel @ u) / L)
-                gy.append(float((P[iris] - (P[up] + P[dn]) / 2) @ np.array([-u[1], u[0]])) / L)
-            # person's left/right eye axes point opposite ways -> flip the second one
-            x = (gx[0] - gx[1]) / 2
-            y = (gy[0] - gy[1]) / 2
-            cx = self.lo.get("gx0", x) * 0.995 + x * 0.005     # learn your "looking straight" point
-            cy = self.lo.get("gy0", y) * 0.995 + y * 0.005
-            self.lo["gx0"], self.lo["gy0"] = cx, cy
-            if max(e.get("blinkLeft", 0), e.get("blinkRight", 0)) < 0.5:
-                e["_look_x"] = float(np.clip((x - cx) / 0.18, -1, 1))
-                e["_look_y"] = float(np.clip(-(y - cy) / 0.08, -1, 1))
-        # laughing = mouth open + smiling at once
-        e["happy"] = max(e["happy"], min(e["aa"], e["happy"] + 0.3) if e["happy"] > 0.3 else 0.0)
-        # avoid blinking while smiling hard squints both eyes on some models: keep it natural
-        return e
+from .calibrate import ExprMapper, neutral_head
 
 
 # ------------------------------------------------------------------ loading
@@ -409,6 +320,8 @@ class AvatarRenderer:
         # pose state (smoothed)
         self.q = {}           # bone -> quaternion (global delta)
         self.expr_w = {}
+        self.profile = None
+        self.mapper = ExprMapper()
         self.t0 = 0.0
         g = self.vrm.global_rest
         hb = self.vrm.bones
@@ -421,7 +334,7 @@ class AvatarRenderer:
             return self.white
         if ti not in self.gltex:
             img = self.vrm.image(ti)
-            t = self.ctx.texture((img.shape[1], img.shape[0]), 4, np.ascontiguousarray(img[::-1]).tobytes())
+            t = self.ctx.texture((img.shape[1], img.shape[0]), 4, np.ascontiguousarray(img).tobytes())   # glTF: v=0 is the TOP row
             t.build_mipmaps()
             t.repeat_x = t.repeat_y = True
             self.gltex[ti] = t
@@ -436,6 +349,12 @@ class AvatarRenderer:
 
     FINGERS = {"Thumb": [(1, 2), (2, 3), (3, 4)], "Index": [(5, 6), (6, 7), (7, 8)], "Middle": [(9, 10), (10, 11), (11, 12)],
                "Ring": [(13, 14), (14, 15), (15, 16)], "Little": [(17, 18), (18, 19), (19, 20)]}
+
+    def set_profile(self, profile):
+        """Your calibration (app/calibrate.py). Cheap to call every frame."""
+        if profile is not self.profile:
+            self.profile = profile
+            self.mapper = ExprMapper(profile)
 
     def _finger_bones(self, side, finger):
         if finger == "Thumb":
@@ -507,6 +426,7 @@ class AvatarRenderer:
         breathe = 0.02 * math.sin(t * 1.6)
         # head + neck
         if head_R_cam is not None:
+            head_R_cam = neutral_head(head_R_cam, self.profile)
             Rg = S @ head_R_cam @ S
             q = mat_to_quat(Rg)
             self._set("neck", quat_to_mat(slerp(np.array([0, 0, 0, 1.0]), q, 0.35)), smooth)
@@ -557,10 +477,10 @@ class AvatarRenderer:
                 tgt_up = S @ (body[f"elbow_{s}"] - body[f"shoulder_{s}"])
                 tgt_lo = S @ (body[f"wrist_{s}"] - body[f"elbow_{s}"])
             if tgt_up is None:
-                # relaxed arms instead of the T-pose
+                # relaxed arms instead of the T-pose, turning with the chest
                 sx = 1.0 if (d_up[0] > 0) else -1.0
-                tgt_up = np.array([0.32 * sx, -1.0, 0.08])
-                tgt_lo = np.array([0.18 * sx, -1.0, 0.25])
+                tgt_up = chest_R @ np.array([0.32 * sx, -1.0, 0.08])
+                tgt_lo = chest_R @ np.array([0.18 * sx, -1.0, 0.25])
             Rup = shortest_arc(d_up, tgt_up)
             self._set(up, Rup, smooth)
             if d_lo is not None:
@@ -594,9 +514,7 @@ class AvatarRenderer:
                 self._relax_hand(side)
         # expressions
         if blend or face3 is not None:
-            if not hasattr(self, "calib"):
-                self.calib = ExprCalib()
-            e = self.calib(blend, face3)
+            e = self.mapper(blend, face3, t)
             for k, v in e.items():
                 if k.startswith("_"):
                     continue
@@ -657,9 +575,10 @@ class AvatarRenderer:
         hp = F @ self.head_pos
         aspect = w / h
         if full_body:
-            cy = hp[1] * 0.52
-            dist = hp[1] * 2.3 * framing
-            eye = np.array([0, cy + 0.05, dist])
+            top = hp[1] + 0.32          # room for tall hair, ears and hats
+            cy = top * 0.5 - 0.02
+            dist = (top * 0.5 + 0.06) / math.tan(math.radians(15)) * framing
+            eye = np.array([0, cy, dist])
             view = look_at(eye, [0, cy, 0])
         else:
             dist = 0.95 * framing

@@ -187,6 +187,8 @@ class HeadState:
     body: dict | None = None      # body-model 3D points (metres, camera axes)
     hands: dict | None = None     # {"l"/"r": {"img": 21x2 px, "world": 21x3 m}}
     pose_all: np.ndarray | None = None   # 33 x (x px, y px, visibility) - overlay only
+    face_expr: np.ndarray | None = None  # face points without the display smoothing
+    body_raw: dict | None = None         # body before the solver (used by the calibration)
     facing: str = "none"                 # front | side | back | none
     face_all: np.ndarray | None = None   # face mesh points even when the head pose came from the body
     locked: bool = False          # True only when face or body actually sees the head this frame
@@ -827,17 +829,20 @@ class HeadTracker:
             fp3 = np.asarray(face_pts, dtype=np.float64)
             if fp3.shape[1] == 2:
                 fp3 = np.hstack([fp3, np.zeros((len(fp3), 1))])
+            st.face_expr = fp3            # expressions need fast eyelids, not extra smoothing
             sm = self.f_face(fp3, t)
             st.face_pts, st.face_pts3 = sm[:, :2], sm
         else:
-            st.face_pts = st.face_pts3 = None
+            st.face_pts = st.face_pts3 = st.face_expr = None
         st.blend = getattr(self, "_last_blend", None) if source == "face" else None
         st.body = pose_world
         if pose_world and getattr(self, "want_body", False) and size is not None:
             # avatars: rebuild the whole body from 2D + learned bone lengths
-            if not hasattr(self, "body_solver"):
+            bones = self.learn.profile.bones if self.learn is not None else {}
+            if not hasattr(self, "body_solver") or self.body_solver.fixed != bones:
                 from .body import BodySolver
-                self.body_solver = BodySolver()
+                self.body_solver = BodySolver(bones)
+            st.body_raw = pose_world
             try:
                 st.body = self.body_solver.update(pose_kp or {}, pose_world, t, size)
             except Exception:
